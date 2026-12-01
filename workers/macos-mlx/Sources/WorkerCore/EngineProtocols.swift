@@ -161,6 +161,65 @@ public struct ASRTranscriptionResult: Sendable {
     }
 }
 
+public struct ASRStreamStartResult: Sendable {
+    public let sessionId: String
+    public let model: String
+    public let sampleRate: Int
+
+    public init(sessionId: String, model: String, sampleRate: Int = 16000) {
+        self.sessionId = sessionId
+        self.model = model
+        self.sampleRate = sampleRate
+    }
+}
+
+public struct ASRStreamChunkResult: Sendable {
+    public let sessionId: String
+    public let confirmedText: String
+    public let provisionalText: String
+    public let language: String?
+    public let decodeMs: Double
+
+    public init(
+        sessionId: String,
+        confirmedText: String,
+        provisionalText: String,
+        language: String?,
+        decodeMs: Double
+    ) {
+        self.sessionId = sessionId
+        self.confirmedText = confirmedText
+        self.provisionalText = provisionalText
+        self.language = language
+        self.decodeMs = decodeMs
+    }
+}
+
+public struct ASRStreamFinishResult: Sendable {
+    public let sessionId: String
+    public let text: String
+    public let language: String?
+    public let decodeMs: Double
+
+    public init(
+        sessionId: String,
+        text: String,
+        language: String?,
+        decodeMs: Double
+    ) {
+        self.sessionId = sessionId
+        self.text = text
+        self.language = language
+        self.decodeMs = decodeMs
+    }
+}
+
+public enum ASREngineError: Error, Sendable {
+    case streamNotFound(String)
+    case invalidAudioChunk(String)
+    case unsupportedEngine(String)
+}
+
 public protocol ASREngine: InferenceEngine {
     func transcribe(audioURL: URL, language: String?, prompt: String?) async throws -> ASRTranscriptionResult
 }

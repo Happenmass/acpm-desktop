@@ -1,3 +1,4 @@
+import EngineASR
 import EngineTTS
 import Foundation
 import Testing
@@ -95,4 +96,181 @@ struct WorkerProtocolTests {
         #expect(WorkerHTTPServer.isAllowedHostHeader("192.168.1.50:18790", mdnsHost: "acpm.local", activeLanIP: "192.168.1.50"))
         #expect(!WorkerHTTPServer.isAllowedHostHeader("evil.example:18790", mdnsHost: "acpm.local", activeLanIP: "192.168.1.50"))
     }
+
+    @Test func qwenStreamingTextSanitizerStripsHeadersAndPreservesSplit() {
+        let s1 = QwenStreamingTextSanitizer.sanitize(
+            confirmedRaw: "language Chinese<asr_",
+            provisionalRaw: "text>你好世界"
+        )
+        #expect(s1.confirmed == "")
+        #expect(s1.provisional == "你好世界")
+        #expect(s1.detectedLanguage == "Chinese")
+
+        let s2 = QwenStreamingTextSanitizer.sanitize(
+            confirmedRaw: "language Chinese<asr_text>明天",
+            provisionalRaw: "开会"
+        )
+        #expect(s2.confirmed == "明天")
+        #expect(s2.provisional == "开会")
+        #expect(s2.detectedLanguage == "Chinese")
+
+        let s3 = QwenStreamingTextSanitizer.sanitize(
+            confirmedRaw: "",
+            provisionalRaw: "language Chinese<asr_"
+        )
+        #expect(s3.confirmed == "")
+        #expect(s3.provisional == "")
+
+        let s4 = QwenStreamingTextSanitizer.sanitize(
+            confirmedRaw: "language Chinese<asr_text>第一句 language English<asr_text>",
+            provisionalRaw: "hello"
+        )
+        #expect(s4.confirmed == "第一句 ")
+        #expect(s4.provisional == "hello")
+        #expect(s4.detectedLanguage == "English")
+
+        let s5 = QwenStreamingTextSanitizer.sanitize(
+            confirmedRaw: "language English<asr_text>Check the ",
+            provisionalRaw: "language model"
+        )
+        #expect(s5.confirmed == "Check the ")
+        #expect(s5.provisional == "language model")
+
+        let s6 = QwenStreamingTextSanitizer.sanitize(
+            confirmedRaw: "language Chinese<asr_text>第一句 ",
+            provisionalRaw: "language None<asr_text>"
+        )
+        #expect(s6.confirmed == "第一句 ")
+        #expect(s6.provisional == "")
+        #expect(s6.detectedLanguage == "Chinese")
+
+        let s7 = QwenStreamingTextSanitizer.sanitize(
+            confirmedRaw: "language None<asr_text>",
+            provisionalRaw: ""
+        )
+        #expect(s7.confirmed == "")
+        #expect(s7.provisional == "")
+        #expect(s7.detectedLanguage == nil)
+    }
+
+    @Test func httpServerHandlesASRStreamRoutesAnd404() async throws {
+        let server = WorkerHTTPServer(
+            config: WorkerHTTPServerConfig(endpoints: [.tcp(host: "127.0.0.1", port: 0)], token: "test-tok"),
+            delegate: MockStreamWorkerDelegate()
+        )
+        try server.start()
+        defer { server.stop() }
+        let port = try #require(server.boundTCPPort)
+
+        func post(_ path: String, json: [String: Any]) async throws -> (Int, [String: Any]) {
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+            req.httpMethod = "POST"
+            req.setValue("Bearer test-tok", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: json)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let http = try #require(resp as? HTTPURLResponse)
+            let parsed = (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+            return (http.statusCode, parsed)
+        }
+
+        let (startStatus, startBody) = try await post("/v1/audio/transcriptions/stream/start", json: [
+            "language": "auto",
+            "prompt": "Hotwords: 言墨",
+        ])
+        #expect(startStatus == 200)
+        #expect(startBody["session_id"] as? String == "s-http-1")
+        #expect(startBody["sample_rate"] as? Int == 16000)
+
+        let pcmB64 = Data([0, 0, 1, 0, 2, 0, 3, 0]).base64EncodedString()
+        let (chunkStatus, chunkBody) = try await post("/v1/audio/transcriptions/stream/chunk", json: [
+            "session_id": "s-http-1",
+            "pcm16_base64": pcmB64,
+        ])
+        #expect(chunkStatus == 200)
+        #expect(chunkBody["confirmed_text"] as? String == "你好")
+        #expect(chunkBody["provisional_text"] as? String == "世界")
+
+        let (missingStatus, missingBody) = try await post("/v1/audio/transcriptions/stream/chunk", json: [
+            "session_id": "unknown",
+            "pcm16_base64": pcmB64,
+        ])
+        #expect(missingStatus == 404)
+        let errObj = missingBody["error"] as? [String: Any]
+        #expect(errObj?["detail"] as? String == "STREAM_NOT_FOUND")
+
+        let (finishKeepStatus, finishKeepBody) = try await post("/v1/audio/transcriptions/stream/finish", json: [
+            "session_id": "s-http-1",
+            "pcm16_base64": pcmB64,
+            "close_after": false,
+        ])
+        #expect(finishKeepStatus == 200)
+        #expect(finishKeepBody["text"] as? String == "你好世界")
+        #expect(finishKeepBody["language"] as? String == "Chinese")
+
+        let (resetStatus, resetBody) = try await post("/v1/audio/transcriptions/stream/reset", json: [
+            "session_id": "s-http-1",
+            "prompt": "Context: 前文\nHotwords: 言墨",
+        ])
+        #expect(resetStatus == 200)
+        #expect(resetBody["status"] as? String == "ok")
+
+        let (finishMissingStatus, finishMissingBody) = try await post("/v1/audio/transcriptions/stream/finish", json: [
+            "session_id": "unknown",
+        ])
+        #expect(finishMissingStatus == 404)
+        #expect((finishMissingBody["error"] as? [String: Any])?["detail"] as? String == "STREAM_NOT_FOUND")
+
+        let (closeStatus, closeBody) = try await post("/v1/audio/transcriptions/stream/close", json: ["session_id": "s-http-1"])
+        #expect(closeStatus == 200)
+        #expect(closeBody["status"] as? String == "closed")
+    }
+}
+
+private final class MockStreamWorkerDelegate: WorkerServerDelegate, @unchecked Sendable {
+    func serverState() async -> String { "warm" }
+    func loadedModelsInfo() async -> [[String: Any]] { [] }
+    func generateChat(_ request: HTTPChatRequest) async throws -> HTTPChatResponse {
+        throw WorkerHTTPError.engineUnavailable("unused")
+    }
+    func transcribeAudio(_ request: HTTPASRRequest) async throws -> ASRTranscriptionResult {
+        throw WorkerHTTPError.engineUnavailable("unused")
+    }
+    func synthesizeSpeech(_ request: HTTPTTSRequest) async throws -> TTSSynthesisResult {
+        throw WorkerHTTPError.engineUnavailable("unused")
+    }
+    func startASRStream(model: String?, language _: String?, prompt _: String?) async throws -> ASRStreamStartResult {
+        ASRStreamStartResult(sessionId: "s-http-1", model: model ?? "qwen3-asr-1.7b", sampleRate: 16000)
+    }
+    func feedASRStreamChunk(sessionId: String, pcm16Data _: Data) async throws -> ASRStreamChunkResult {
+        guard sessionId == "s-http-1" else {
+            throw WorkerHTTPError.notFound("Unknown or expired ASR stream session '\(sessionId)'")
+        }
+        return ASRStreamChunkResult(
+            sessionId: sessionId,
+            confirmedText: "你好",
+            provisionalText: "世界",
+            language: "Chinese",
+            decodeMs: 5.0
+        )
+    }
+    func finishASRStream(sessionId: String, tailPcm16Data _: Data?, closeAfter _: Bool) async throws -> ASRStreamFinishResult {
+        guard sessionId == "s-http-1" else {
+            throw WorkerHTTPError.notFound("Unknown or expired ASR stream session '\(sessionId)'")
+        }
+        return ASRStreamFinishResult(
+            sessionId: sessionId,
+            text: "你好世界",
+            language: "Chinese",
+            decodeMs: 7.5
+        )
+    }
+    func resetASRStream(sessionId: String, language _: String?, prompt _: String?) async throws {
+        guard sessionId == "s-http-1" else {
+            throw WorkerHTTPError.notFound("Unknown or expired ASR stream session '\(sessionId)'")
+        }
+    }
+    func closeASRStream(sessionId _: String) async {}
+    func clearCaches() async {}
+    func requestShutdown() async {}
 }

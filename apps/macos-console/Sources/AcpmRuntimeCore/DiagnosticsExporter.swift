@@ -68,7 +68,7 @@ public struct RedactedDiagnosticsBundle: Codable, Sendable, Equatable {
 
 public enum DiagnosticsExporter {
     public static func buildBundle(
-        appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0",
+        appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0",
         hardware: HardwareRecommendation,
         connected: Bool,
         discovery: RuntimeDiscovery?,
@@ -98,7 +98,7 @@ public enum DiagnosticsExporter {
     }
 
     public static func buildJSONData(
-        appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0",
+        appVersion: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0",
         hardware: HardwareRecommendation,
         connected: Bool,
         discovery: RuntimeDiscovery?,

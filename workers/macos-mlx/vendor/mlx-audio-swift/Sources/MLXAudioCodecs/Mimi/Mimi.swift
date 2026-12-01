@@ -1,0 +1,422 @@
+import Foundation
+import HuggingFace
+import MLX
+import MLXAudioCore
+import MLXNN
+import Tokenizers
+
+// MARK: - Configs
+
+public struct MimiConfig {
+    public let channels: Int
+    public let sampleRate: Double
+    public let frameRate: Double
+    public let renormalize: Bool
+    public let seanet: SeanetConfig
+    public let transformer: TransformerConfig
+    public let quantizerNQ: Int
+    public let quantizerBins: Int
+    public let quantizerDim: Int
+
+    public init(
+        channels: Int,
+        sampleRate: Double,
+        frameRate: Double,
+        renormalize: Bool,
+        seanet: SeanetConfig,
+        transformer: TransformerConfig,
+        quantizerNQ: Int,
+        quantizerBins: Int,
+        quantizerDim: Int
+    ) {
+        self.channels = channels
+        self.sampleRate = sampleRate
+        self.frameRate = frameRate
+        self.renormalize = renormalize
+        self.seanet = seanet
+        self.transformer = transformer
+        self.quantizerNQ = quantizerNQ
+        self.quantizerBins = quantizerBins
+        self.quantizerDim = quantizerDim
+    }
+}
+
+@inline(__always) private func product(_ xs: [Int]) -> Int { xs.reduce(1, *) }
+
+public func mimi_202407(numCodebooks: Int) -> MimiConfig {
+    let seanet = SeanetConfig(
+        dimension: 512,
+        channels: 1,
+        causal: true,
+        nfilters: 64,
+        nresidualLayers: 1,
+        ratios: [8, 6, 5, 4],
+        ksize: 7,
+        residualKsize: 3,
+        lastKsize: 3,
+        dilationBase: 2,
+        padMode: .constant,
+        trueSkip: true,
+        compress: 2
+    )
+    let transformer = TransformerConfig(
+        dModel: seanet.dimension,
+        numHeads: 8,
+        numLayers: 8,
+        causal: true,
+        normFirst: true,
+        biasFF: false,
+        biasAttn: false,
+        layerScale: 0.01,
+        positionalEmbedding: "rope",
+        useConvBlock: false,
+        crossAttention: false,
+        convKernelSize: 3,
+        useConvBias: true,
+        gating: false,
+        norm: "layer_norm",
+        context: 250,
+        maxPeriod: 10_000,
+        maxSeqLen: 8_192,
+        kvRepeat: 1,
+        dimFeedforward: 2_048,
+        convLayout: true // transformer expects [B,C,T] at API boundary
+    )
+    return MimiConfig(
+        channels: 1,
+        sampleRate: 24_000,
+        frameRate: 12.5,
+        renormalize: true,
+        seanet: seanet,
+        transformer: transformer,
+        quantizerNQ: numCodebooks,
+        quantizerBins: 2_048,
+        quantizerDim: 256
+    )
+}
+
+// MARK: - Mimi
+
+public final class Mimi: Module {
+    public let cfg: MimiConfig
+
+    @ModuleInfo public var encoder: SeanetEncoder
+    @ModuleInfo public var decoder: SeanetDecoder
+    @ModuleInfo public var quantizer: SplitResidualVectorQuantizer
+
+    @ModuleInfo public var encoder_transformer: ProjectedTransformer
+    @ModuleInfo public var decoder_transformer: ProjectedTransformer
+
+    @ModuleInfo public var downsample: ConvDownsample1d
+    @ModuleInfo public var upsample: ConvTrUpsample1d
+
+    public private(set) var encoderCache: [KVCache]
+    public private(set) var decoderCache: [KVCache]
+
+    private let downsampleStride: Int
+
+    public init(cfg: MimiConfig) {
+        self.cfg = cfg
+
+        let encFPS = cfg.sampleRate / Double(product(cfg.seanet.ratios))
+        self.downsampleStride = Int(encFPS / cfg.frameRate)
+
+        self._encoder = ModuleInfo(wrappedValue: SeanetEncoder(cfg: cfg.seanet))
+        self._decoder = ModuleInfo(wrappedValue: SeanetDecoder(cfg: cfg.seanet))
+
+        self._quantizer = ModuleInfo(wrappedValue: SplitResidualVectorQuantizer(
+            dim: cfg.quantizerDim,
+            inputDim: cfg.seanet.dimension,
+            outputDim: cfg.seanet.dimension,
+            nq: cfg.quantizerNQ,
+            bins: cfg.quantizerBins
+        ))
+
+        self._encoder_transformer = ModuleInfo(wrappedValue: ProjectedTransformer(
+            cfg: cfg.transformer,
+            inputDim: cfg.seanet.dimension,
+            outputDims: [cfg.seanet.dimension]
+        ))
+        self._decoder_transformer = ModuleInfo(wrappedValue: ProjectedTransformer(
+            cfg: cfg.transformer,
+            inputDim: cfg.seanet.dimension,
+            outputDims: [cfg.seanet.dimension]
+        ))
+
+        self._downsample = ModuleInfo(wrappedValue: ConvDownsample1d(
+            stride: downsampleStride, dim: cfg.seanet.dimension, causal: true
+        ))
+        self._upsample = ModuleInfo(wrappedValue: ConvTrUpsample1d(
+            stride: downsampleStride, dim: cfg.seanet.dimension, causal: true
+        ))
+
+        self.encoderCache = _encoder_transformer.wrappedValue.makeCache()
+        self.decoderCache = _decoder_transformer.wrappedValue.makeCache()
+    }
+
+    public func resetState() {
+        encoder.resetState()
+        decoder.resetState()
+        downsample.resetState()
+        upsample.resetState()
+        for c in decoderCache { c.trim(c.offset)}
+        for c in encoderCache { c.trim(c.offset) }
+    }
+
+    public var frameRate: Double { cfg.frameRate }
+    public var sampleRate: Double { cfg.sampleRate }
+
+    public func encode(_ xs: MLXArray) -> MLXArray {
+        encoder.resetState()
+        for c in encoderCache { c.trim(c.offset)  }
+
+        var z = encoder(xs)
+        z = encoder_transformer(z, cache: encoderCache)[0]
+        z = downsample(z)
+        return quantizer.encode(z) // [B, nq, Tq]
+    }
+
+    public func decode(_ codes: MLXArray) -> MLXArray {
+        decoder.resetState()
+        for c in decoderCache { c.trim(c.offset)  }
+
+        var z = quantizer.decode(codes) // [B, Cdim, Tq]
+        z = upsample(z)
+        z = decoder_transformer(z, cache: decoderCache)[0]
+        return decoder(z) // [B, 1, T]
+    }
+
+    public func encodeStep(_ xs: MLXArray) -> MLXArray {
+        let noFrames = MLXArray.zeros([xs.dim(0), cfg.quantizerNQ, 0], type: UInt32.self)
+        var z = encoder.step(xs)
+        if z.dim(-1) == 0 { return noFrames }
+        z = encoder_transformer(z, cache: encoderCache)[0]
+        z = downsample.step(z)
+        if z.dim(-1) == 0 { return noFrames }
+        z = quantizer.encode(z)
+        return z
+    }
+
+    public func decodeStep(_ codes: MLXArray) -> MLXArray {
+        var z = quantizer.decode(codes)
+        z = upsample.step(z)
+        z = decoder_transformer(z, cache: decoderCache)[0]
+        z = decoder.step(z)
+        return z
+    }
+}
+
+// MARK: - Streaming
+
+public final class MimiStreamingDecoder {
+    private let mimi: Mimi
+
+    public init(_ mimi: Mimi) {
+        self.mimi = mimi
+        reset()
+    }
+
+    public func reset() {
+        mimi.decoder.resetState()
+        mimi.upsample.resetState()
+        for c in mimi.decoderCache { c.trim(c.offset) }
+    }
+
+    public func decodeFrames(_ tokens: MLXArray) -> MLXArray {
+        let tok = (tokens.ndim == 2) ? tokens.expandedDimensions(axes: [0]) : tokens // ensure [B,C,T]
+        let T = tok.shape[2]
+
+        var pcs: [MLXArray] = []
+        for t in 0 ..< T {
+            let left = split(tok, indices: [t], axis: 2)
+            let mid = split(left[1], indices: [1], axis: 2)[0]
+            pcs.append(mimi.decodeStep(mid))
+        }
+        return concatenated(pcs, axis: 2) // [B, 1, samples]
+    }
+}
+
+public extension Mimi {
+    static func fromPretrained(
+        repoId: String = "kyutai/moshiko-pytorch-bf16",
+        filename: String = "tokenizer-e351c8d8-checkpoint125.safetensors",
+        cache: HubCache = .default,
+        progressHandler: @Sendable @escaping (Progress) -> Void
+    ) async throws -> Mimi {
+        print("[Mimi] Starting Mimi model loading from \(repoId)")
+
+        print("[Mimi] Downloading/snapshotting weights file...")
+        let snapshotStart = CFAbsoluteTimeGetCurrent()
+        guard let repoID = Repo.ID(rawValue: repoId) else {
+            throw NSError(
+                domain: "Mimi",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid repository ID: \(repoId)"]
+            )
+        }
+        let modelSubdir = repoID.description.replacingOccurrences(of: "/", with: "_")
+        let modelDir = cache.cacheDirectory
+            .appendingPathComponent("mlx-audio")
+            .appendingPathComponent(modelSubdir)
+        let weightFileURL = modelDir.appendingPathComponent(filename)
+
+        if !FileManager.default.fileExists(atPath: weightFileURL.path) {
+            try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
+
+            let client = HubClient(cache: cache)
+            _ = try await client.downloadSnapshot(
+                of: repoID,
+                kind: .model,
+                to: modelDir,
+                revision: "main",
+                matching: [filename],
+                progressHandler: progressHandler
+            )
+        }
+
+        guard FileManager.default.fileExists(atPath: weightFileURL.path) else {
+            throw NSError(
+                domain: "Mimi",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Expected weights file not found at \(weightFileURL.path)"]
+            )
+        }
+        let snapshotTime = CFAbsoluteTimeGetCurrent() - snapshotStart
+        print(String(format: "[Mimi] Weights file snapshot completed in %.2f seconds", snapshotTime))
+
+        return try fromModelDirectory(modelDir, filename: filename)
+    }
+
+    /// Load a Mimi tokenizer checkpoint without contacting the Hub.
+    static func fromModelDirectory(
+        _ directory: URL,
+        filename: String = "tokenizer-e351c8d8-checkpoint125.safetensors"
+    ) throws -> Mimi {
+        let preferred = [directory.appendingPathComponent(filename), directory.appendingPathComponent("model.safetensors")]
+        let weightsURL: URL
+        if let existing = preferred.first(where: { FileManager.default.fileExists(atPath: $0.path) }) {
+            weightsURL = existing
+        } else {
+            let candidates = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "safetensors" }
+            guard candidates.count == 1 else {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+            weightsURL = candidates[0]
+        }
+        let model = Mimi(cfg: mimi_202407(numCodebooks: 32))
+        let weights = model.sanitize(weights: try loadArrays(url: weightsURL))
+        _ = model.filterMap { module, name, _ in
+            if let codebook = module as? EuclideanCodebook, name == "initialized" {
+                codebook.updateInPlace()
+            }
+            return true
+        }
+        try model.update(parameters: ModuleParameters.unflattened(weights), verify: .all)
+        model.train(false)
+        eval(model)
+        return model
+    }
+
+    private func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        var out: [String: MLXArray] = [:]
+
+        for (rawKey, rawVal) in weights {
+            var k = rawKey
+                .split(separator: ".")
+                .map { seg -> String in
+                    if seg.hasPrefix("_") { return String(seg.dropFirst()) }
+                    return String(seg)
+                }
+                .joined(separator: ".")
+
+            if k.hasPrefix("encoder.model.") {
+                k = k.replacingOccurrences(of: "encoder.model.", with: "encoder.")
+            }
+            if k.hasPrefix("decoder.model.") {
+                k = k.replacingOccurrences(of: "decoder.model.", with: "decoder.")
+            }
+
+            if k.hasSuffix(".in_proj_weight") {
+                k = k.replacingOccurrences(of: ".in_proj_weight", with: ".in_proj.weight")
+            }
+            if k.hasSuffix(".linear1.weight") {
+                k = k.replacingOccurrences(of: ".linear1.weight", with: ".gating.linear1.weight")
+            }
+            if k.hasSuffix(".linear2.weight") {
+                k = k.replacingOccurrences(of: ".linear2.weight", with: ".gating.linear2.weight")
+            }
+
+            let decIdx = [2, 5, 8, 11]
+            for (layerIdx, decoderIdx) in decIdx.enumerated() {
+                k = k.replacingOccurrences(of: "decoder.\(decoderIdx).",
+                                           with: "decoder.layers.\(layerIdx).upsample.")
+                k = k.replacingOccurrences(of: "decoder.\(decoderIdx + 1).",
+                                           with: "decoder.layers.\(layerIdx).residuals.0.")
+            }
+            let encIdx = [1, 4, 7, 10]
+            for (layerIdx, encoderIdx) in encIdx.enumerated() {
+                k = k.replacingOccurrences(of: "encoder.\(encoderIdx).",
+                                           with: "encoder.layers.\(layerIdx).residuals.0.")
+                k = k.replacingOccurrences(of: "encoder.\(encoderIdx + 2).",
+                                           with: "encoder.layers.\(layerIdx).downsample.")
+            }
+
+            k = k.replacingOccurrences(of: "decoder.0.", with: "decoder.init_conv1d.")
+            k = k.replacingOccurrences(of: "decoder.14.", with: "decoder.final_conv1d.")
+            k = k.replacingOccurrences(of: "encoder.0.", with: "encoder.init_conv1d.")
+            k = k.replacingOccurrences(of: "encoder.14.", with: "encoder.final_conv1d.")
+            k = k.replacingOccurrences(of: ".block.1.", with: ".block.0.")
+            k = k.replacingOccurrences(of: ".block.3.", with: ".block.1.")
+
+            var v = rawVal
+            if k.hasSuffix(".conv.weight")
+                || k.hasSuffix(".output_proj.weight")
+                || k.hasSuffix(".input_proj.weight") {
+                if v.ndim >= 2 {
+                    v = swappedAxes(v, v.ndim - 1, v.ndim - 2)
+                }
+            }
+            if k.hasSuffix(".convtr.weight") {
+                if v.ndim == 3 {
+                    // PyTorch (inCh, outCh/groups, ksize) → MLX (outCh, ksize, inCh/groups)
+                    if v.shape[1] == 1 {
+                        // Depthwise: (dim, 1, ksize) → (dim, ksize, 1)
+                        v = swappedAxes(v, 1, 2)
+                    } else {
+                        // Regular: (inCh, outCh, ksize) → (outCh, ksize, inCh)
+                        v = v.transposed(1, 2, 0)
+                    }
+                }
+            }
+
+            out[k] = v
+        }
+
+        return out
+    }
+}
+
+// MARK: -
+
+public final class MimiTokenizer {
+    public let codec: Mimi
+    public init(_ codec: Mimi) {
+        codec.train(false)
+        self.codec = codec
+    }
+}
+
+extension Mimi: AudioCodecModel {
+    public typealias EncodedAudio = MLXArray
+
+    public var codecSampleRate: Double? { sampleRate }
+
+    public func encodeAudio(_ waveform: MLXArray) -> MLXArray {
+        encode(waveform)
+    }
+
+    public func decodeAudio(_ input: MLXArray) -> MLXArray {
+        decode(input)
+    }
+}

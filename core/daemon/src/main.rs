@@ -3,28 +3,35 @@ mod config;
 mod diagnostics;
 mod discovery;
 mod downloader;
+mod identity;
 mod mdns;
 mod multipart;
 mod supervisor;
+mod sync_http;
+mod sync_state;
+mod sync_store;
+#[cfg(test)]
+mod sync_tests;
 mod voices;
 mod worker_client;
 
 use acpm_pal::{default_telemetry, HostProfile, RuntimePaths, SystemTelemetry};
 use acpm_protocol::{
-    ApiError, ApiErrorEnvelope, BudgetTier, ChatCompletionRequest, CreateSpeechBatchRequest,
-    CreateVoiceRequest, DiagnosticFailure, ErrorCode, FailureStage, ModelDownloadState,
-    ModelStatusInfo, Priority, SpeechBatchState, SpeechRequest, StartDownloadRequest,
-    TranscriptionRequest, UpdateModelConfigRequest, UpdateSystemConfigRequest, VadRequest,
-    VoiceProfile,
+    ApiError, ApiErrorEnvelope, AsrStreamChunkRequest, AsrStreamCloseRequest,
+    AsrStreamFinishRequest, AsrStreamResetRequest, AsrStreamStartRequest, BudgetTier, ChatCompletionRequest,
+    CreateSpeechBatchRequest, CreateVoiceRequest, DiagnosticFailure, ErrorCode, FailureStage,
+    ModelDownloadState, ModelStatusInfo, Priority, SpeechBatchState, SpeechRequest,
+    StartDownloadRequest, TranscriptionRequest, UpdateModelConfigRequest,
+    UpdateSystemConfigRequest, VadRequest, VoiceProfile,
 };
 use acpm_registry::ModelRegistry;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Request, StatusCode};
-use axum::middleware::{self, Next};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, head, patch, post};
 use axum::{Json, Router};
 use batches::BatchManager;
 use clap::Parser;
@@ -36,7 +43,8 @@ use diagnostics::DiagnosticsStore;
 use discovery::{DiscoveryGuard, RuntimeDiscovery};
 use downloader::DownloadManager;
 use futures_util::stream;
-use mdns::{normalize_mdns_hostname, MdnsAdvertiser, MdnsConfig};
+use identity::HubIdentity;
+use mdns::{build_mdns_instance_name, normalize_mdns_hostname, MdnsAdvertiser, MdnsConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -45,6 +53,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use supervisor::{RequestContext, RuntimeSupervisor, SpeechOutput, SupervisorConfig};
+use sync_state::{NonceCache, PairingSessionStore};
+use sync_store::SyncStore;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
@@ -67,11 +77,14 @@ struct Args {
     #[arg(long, default_value = "acpm.local")]
     mdns_host: String,
 
-    #[arg(long, default_value = "acpm-desktop")]
-    mdns_service_name: String,
+    #[arg(long)]
+    mdns_service_name: Option<String>,
 
     #[arg(long, default_value_t = false)]
     no_mdns: bool,
+
+    #[arg(long, default_value_t = false)]
+    no_sync: bool,
 
     #[arg(long)]
     token: Option<String>,
@@ -105,17 +118,22 @@ struct Args {
 }
 
 #[derive(Clone)]
-struct AppState {
-    token: String,
-    profile: HostProfile,
-    supervisor: RuntimeSupervisor,
-    voices: VoiceStore,
-    batches: BatchManager,
-    downloads: DownloadManager,
-    http_base_url: String,
-    mdns_hostname: Option<String>,
-    mdns_base_url: Option<String>,
-    active_lan_ip: Arc<RwLock<Option<Ipv4Addr>>>,
+pub(crate) struct AppState {
+    pub(crate) token: String,
+    pub(crate) profile: HostProfile,
+    pub(crate) supervisor: RuntimeSupervisor,
+    pub(crate) voices: VoiceStore,
+    pub(crate) batches: BatchManager,
+    pub(crate) downloads: DownloadManager,
+    pub(crate) http_base_url: String,
+    pub(crate) mdns_hostname: Option<String>,
+    pub(crate) mdns_base_url: Option<String>,
+    pub(crate) active_lan_ip: Arc<RwLock<Option<Ipv4Addr>>>,
+    pub(crate) hub_identity: HubIdentity,
+    pub(crate) sync_store: SyncStore,
+    pub(crate) pairing_sessions: PairingSessionStore,
+    pub(crate) nonce_cache: NonceCache,
+    pub(crate) sync_enabled: bool,
 }
 
 #[derive(Serialize)]
@@ -161,7 +179,7 @@ struct UnloadAllResponse {
     unloaded: Vec<String>,
 }
 
-fn api_error_into_response(err: ApiError) -> Response {
+pub(crate) fn api_error_into_response(err: ApiError) -> Response {
     let status = StatusCode::from_u16(err.code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let req_id = err.request_id.clone();
     let mut resp = (status, Json(ApiErrorEnvelope { error: err })).into_response();
@@ -172,7 +190,7 @@ fn api_error_into_response(err: ApiError) -> Response {
     resp
 }
 
-fn api_error_response(
+pub(crate) fn api_error_response(
     code: ErrorCode,
     stage: FailureStage,
     detail: impl Into<String>,
@@ -204,7 +222,7 @@ fn extract_host_name(raw_host: &str) -> Option<String> {
     Some(name.trim_end_matches('.').to_ascii_lowercase())
 }
 
-fn is_allowed_local_host(
+pub(crate) fn is_allowed_local_host(
     host: &str,
     allowed_mdns_host: Option<&str>,
     active_lan_ip: Option<Ipv4Addr>,
@@ -251,7 +269,7 @@ fn load_or_create_token(data_dir: &Path, cli_token: Option<String>) -> std::io::
     Ok(generated)
 }
 
-fn extract_request_id(headers: &HeaderMap) -> String {
+pub(crate) fn extract_request_id(headers: &HeaderMap) -> String {
     headers
         .get("X-AI-Request-Id")
         .and_then(|v| v.to_str().ok())
@@ -294,70 +312,6 @@ fn extract_request_context(headers: &HeaderMap) -> RequestContext {
         caller,
         priority,
     }
-}
-
-async fn security_middleware(
-    State(state): State<AppState>,
-    req: Request<Body>,
-    next: Next,
-) -> Response {
-    let request_id = extract_request_id(req.headers());
-    if req.uri().path() == "/healthz" {
-        let mut resp = next.run(req).await;
-        if let Ok(hv) = HeaderValue::from_str(&request_id) {
-            resp.headers_mut()
-                .insert(HeaderName::from_static("x-ai-request-id"), hv);
-        }
-        return resp;
-    }
-
-    let active_ip = state.active_lan_ip.read().ok().and_then(|g| *g);
-    if let Some(host_val) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
-        if !is_allowed_local_host(host_val, state.mdns_hostname.as_deref(), active_ip) {
-            return api_error_response(
-                ErrorCode::Forbidden,
-                FailureStage::HttpAdmission,
-                "INVALID_HOST_HEADER",
-                "Rejected non-loopback or non-LAN Host header.",
-                request_id,
-            );
-        }
-    }
-
-    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-        if !origin.is_empty() {
-            return api_error_response(
-                ErrorCode::Forbidden,
-                FailureStage::HttpAdmission,
-                "ORIGIN_HEADER_REJECTED",
-                "Browser cross-origin requests are blocked.",
-                request_id,
-            );
-        }
-    }
-
-    let auth_header = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let expected = format!("Bearer {}", state.token);
-    if auth_header != expected {
-        return api_error_response(
-            ErrorCode::Unauthorized,
-            FailureStage::HttpAdmission,
-            "INVALID_OR_MISSING_TOKEN",
-            "Missing or invalid Bearer token.",
-            request_id,
-        );
-    }
-
-    let mut resp = next.run(req).await;
-    if let Ok(hv) = HeaderValue::from_str(&request_id) {
-        resp.headers_mut()
-            .insert(HeaderName::from_static("x-ai-request-id"), hv);
-    }
-    resp
 }
 
 async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
@@ -635,6 +589,66 @@ async fn audio_transcriptions_handler(
     };
 
     match state.supervisor.transcribe(req, ctx).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => api_error_into_response(err),
+    }
+}
+
+async fn audio_transcription_stream_start_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AsrStreamStartRequest>,
+) -> Response {
+    let ctx = extract_request_context(&headers);
+    match state.supervisor.start_asr_stream(payload, ctx).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => api_error_into_response(err),
+    }
+}
+
+async fn audio_transcription_stream_chunk_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AsrStreamChunkRequest>,
+) -> Response {
+    let ctx = extract_request_context(&headers);
+    match state.supervisor.feed_asr_stream_chunk(payload, ctx).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => api_error_into_response(err),
+    }
+}
+
+async fn audio_transcription_stream_reset_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AsrStreamResetRequest>,
+) -> Response {
+    let ctx = extract_request_context(&headers);
+    match state.supervisor.reset_asr_stream(payload, ctx).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => api_error_into_response(err),
+    }
+}
+
+async fn audio_transcription_stream_finish_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AsrStreamFinishRequest>,
+) -> Response {
+    let ctx = extract_request_context(&headers);
+    match state.supervisor.finish_asr_stream(payload, ctx).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => api_error_into_response(err),
+    }
+}
+
+async fn audio_transcription_stream_close_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<AsrStreamCloseRequest>,
+) -> Response {
+    let ctx = extract_request_context(&headers);
+    match state.supervisor.close_asr_stream(payload, ctx).await {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
         Err(err) => api_error_into_response(err),
     }
@@ -1320,6 +1334,130 @@ fn parse_budget_tier(raw: &str) -> Result<BudgetTier, String> {
     }
 }
 
+pub(crate) fn build_app(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/v1/hub/identity", get(sync_http::hub_identity_handler))
+        .route("/v1/sync/vaults/register", post(sync_http::register_vault_handler))
+        .route(
+            "/v1/sync/vaults/:vault_id/changes",
+            get(sync_http::get_sync_changes_handler).post(sync_http::push_sync_changes_handler),
+        )
+        .route(
+            "/v1/sync/vaults/:vault_id/blobs/:blob_id",
+            head(sync_http::head_sync_blob_handler)
+                .put(sync_http::put_sync_blob_handler)
+                .get(sync_http::get_sync_blob_handler),
+        )
+        .route(
+            "/v1/pairing/sessions",
+            post(sync_http::create_pairing_session_handler),
+        )
+        .route(
+            "/v1/pairing/sessions/:session_id",
+            get(sync_http::get_pairing_session_handler),
+        )
+        .route(
+            "/v1/pairing/redeem",
+            post(sync_http::redeem_pairing_session_handler),
+        )
+        .route("/v1/devices", get(sync_http::list_devices_handler))
+        .route(
+            "/v1/devices/:device_id",
+            patch(sync_http::patch_device_handler).delete(sync_http::delete_device_handler),
+        )
+        .route("/v1/models", get(list_models))
+        .route("/v1/models/prewarm", post(prewarm_models_handler))
+        .route("/v1/models/downloads", get(list_downloads_handler))
+        .route("/v1/models/:id", delete(delete_model_handler))
+        .route("/v1/models/:id/load", post(load_model_handler))
+        .route("/v1/models/:id/unload", post(unload_model_handler))
+        .route("/v1/models/:id/config", patch(update_model_config_handler))
+        .route(
+            "/v1/models/:id/download",
+            get(get_download_handler).post(start_download_handler),
+        )
+        .route(
+            "/v1/models/:id/download/cancel",
+            post(cancel_download_handler),
+        )
+        .route("/v1/system/status", get(system_status))
+        .route(
+            "/v1/system/config",
+            get(get_system_config_handler).patch(update_system_config_handler),
+        )
+        .route("/v1/system/failures", get(system_failures))
+        .route("/v1/system/events", get(system_events))
+        .route("/v1/system/unload-all", post(unload_all_handler))
+        .route("/v1/chat/completions", post(chat_completions_handler))
+        .route(
+            "/v1/audio/transcriptions",
+            post(audio_transcriptions_handler),
+        )
+        .route(
+            "/v1/audio/transcriptions/stream/start",
+            post(audio_transcription_stream_start_handler),
+        )
+        .route(
+            "/v1/audio/transcriptions/stream/chunk",
+            post(audio_transcription_stream_chunk_handler),
+        )
+        .route(
+            "/v1/audio/transcriptions/stream/reset",
+            post(audio_transcription_stream_reset_handler),
+        )
+        .route(
+            "/v1/audio/transcriptions/stream/finish",
+            post(audio_transcription_stream_finish_handler),
+        )
+        .route(
+            "/v1/audio/transcriptions/stream/close",
+            post(audio_transcription_stream_close_handler),
+        )
+        .route("/v1/audio/speech", post(audio_speech_handler))
+        .route("/v1/audio/vad", post(audio_vad_handler))
+        .route("/v1/audio/diarization", post(diarization_deferred_handler))
+        .route(
+            "/v1/audio/voices",
+            get(list_voices_handler).post(create_voice_handler),
+        )
+        .route(
+            "/v1/audio/voices/:id",
+            get(get_voice_handler).delete(delete_voice_handler),
+        )
+        .route("/v1/audio/voices/:id/sample", get(get_voice_sample_handler))
+        .route(
+            "/v1/audio/speech/batches",
+            get(list_speech_batches_handler).post(create_speech_batch_handler),
+        )
+        .route(
+            "/v1/audio/speech/batches/:id",
+            get(get_speech_batch_handler),
+        )
+        .route(
+            "/v1/audio/speech/batches/:id/events",
+            get(speech_batch_events_handler),
+        )
+        .route(
+            "/v1/audio/speech/batches/:id/pause",
+            post(pause_speech_batch_handler),
+        )
+        .route(
+            "/v1/audio/speech/batches/:id/resume",
+            post(resume_speech_batch_handler),
+        )
+        .route(
+            "/v1/audio/speech/batches/:id/cancel",
+            post(cancel_speech_batch_handler),
+        )
+        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            sync_http::security_middleware,
+        ))
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -1406,6 +1544,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let reaper_handle = supervisor.start_reaper_task(reaper_interval);
 
     let token = load_or_create_token(&paths.data_dir, args.token)?;
+    let hub_identity = HubIdentity::load_or_create(&paths.hub_identity_json)?;
+    let sync_store = SyncStore::open(&paths.sync_db)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    let pairing_sessions = PairingSessionStore::new();
+    let nonce_cache = NonceCache::new();
+    let sync_enabled = !args.no_sync;
+
     let mdns_enabled = !args.no_mdns;
     let bind_host = args
         .host
@@ -1433,16 +1578,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|h| format!("http://{h}:{}", local_addr.port()));
 
     let mut mdns_advertiser = mdns_hostname.as_ref().map(|host| {
+        let service_name = build_mdns_instance_name(
+            args.mdns_service_name.as_deref(),
+            host,
+            &hub_identity.hub_instance_id,
+        );
         MdnsAdvertiser::start(MdnsConfig {
-            service_name: args.mdns_service_name.clone(),
+            service_name,
             hostname: host.clone(),
             port: local_addr.port(),
-            capabilities: vec![
-                "llm".to_string(),
-                "asr".to_string(),
-                "tts".to_string(),
-                "vad".to_string(),
-            ],
+            hub_instance_id: hub_identity.hub_instance_id.clone(),
+            server_pubkey_fp: hub_identity.server_pubkey_fp.clone(),
+            sync_enabled,
         })
     });
     let active_lan_ip = mdns_advertiser
@@ -1456,7 +1603,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         token.clone(),
         profile.platform.clone(),
     )
-    .with_mdns(mdns_hostname.clone(), local_addr.port());
+    .with_mdns(mdns_hostname.clone(), local_addr.port())
+    .with_hub_identity(
+        hub_identity.hub_instance_id.clone(),
+        hub_identity.server_pubkey_fp.clone(),
+    );
     let _guard = DiscoveryGuard::write_atomic(&paths.runtime_json, &discovery)?;
 
     let downloads = DownloadManager::new(supervisor.clone());
@@ -1471,80 +1622,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mdns_hostname,
         mdns_base_url: mdns_base_url.clone(),
         active_lan_ip,
+        hub_identity,
+        sync_store,
+        pairing_sessions: pairing_sessions.clone(),
+        nonce_cache: nonce_cache.clone(),
+        sync_enabled,
     };
 
-    let app = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/v1/models", get(list_models))
-        .route("/v1/models/prewarm", post(prewarm_models_handler))
-        .route("/v1/models/downloads", get(list_downloads_handler))
-        .route("/v1/models/:id", delete(delete_model_handler))
-        .route("/v1/models/:id/load", post(load_model_handler))
-        .route("/v1/models/:id/unload", post(unload_model_handler))
-        .route("/v1/models/:id/config", patch(update_model_config_handler))
-        .route(
-            "/v1/models/:id/download",
-            get(get_download_handler).post(start_download_handler),
-        )
-        .route(
-            "/v1/models/:id/download/cancel",
-            post(cancel_download_handler),
-        )
-        .route("/v1/system/status", get(system_status))
-        .route(
-            "/v1/system/config",
-            get(get_system_config_handler).patch(update_system_config_handler),
-        )
-        .route("/v1/system/failures", get(system_failures))
-        .route("/v1/system/events", get(system_events))
-        .route("/v1/system/unload-all", post(unload_all_handler))
-        .route("/v1/chat/completions", post(chat_completions_handler))
-        .route(
-            "/v1/audio/transcriptions",
-            post(audio_transcriptions_handler),
-        )
-        .route("/v1/audio/speech", post(audio_speech_handler))
-        .route("/v1/audio/vad", post(audio_vad_handler))
-        .route("/v1/audio/diarization", post(diarization_deferred_handler))
-        .route(
-            "/v1/audio/voices",
-            get(list_voices_handler).post(create_voice_handler),
-        )
-        .route(
-            "/v1/audio/voices/:id",
-            get(get_voice_handler).delete(delete_voice_handler),
-        )
-        .route("/v1/audio/voices/:id/sample", get(get_voice_sample_handler))
-        .route(
-            "/v1/audio/speech/batches",
-            get(list_speech_batches_handler).post(create_speech_batch_handler),
-        )
-        .route(
-            "/v1/audio/speech/batches/:id",
-            get(get_speech_batch_handler),
-        )
-        .route(
-            "/v1/audio/speech/batches/:id/events",
-            get(speech_batch_events_handler),
-        )
-        .route(
-            "/v1/audio/speech/batches/:id/pause",
-            post(pause_speech_batch_handler),
-        )
-        .route(
-            "/v1/audio/speech/batches/:id/resume",
-            post(resume_speech_batch_handler),
-        )
-        .route(
-            "/v1/audio/speech/batches/:id/cancel",
-            post(cancel_speech_batch_handler),
-        )
-        .layer(DefaultBodyLimit::max(128 * 1024 * 1024))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            security_middleware,
-        ))
-        .with_state(state);
+    let sync_cleanup_handle = {
+        let ps = pairing_sessions;
+        let nc = nonce_cache;
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let now_ms = sync_http::current_time_ms();
+                ps.purge_expired(now_ms);
+                nc.purge_expired(now_ms);
+            }
+        })
+    };
+
+    let app = build_app(state);
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -1634,6 +1734,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     reaper_handle.abort();
+    sync_cleanup_handle.abort();
     batches.cancel_all_active();
     downloads.cancel_all_active();
     supervisor.shutdown_all().await;

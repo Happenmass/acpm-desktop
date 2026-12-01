@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -32,3 +32,10 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 libc = "0.2"
+base64 = "0.22"
+ed25519-dalek = "2.2"
+hex = "0.4"
+http-body-util = "0.1"
+rand = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+subtle = "2.6"

@@ -50,6 +50,7 @@ impl ErrorCode {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FailureStage {
     HttpAdmission,
+    SyncAdmission,
     AudioValidation,
     ModelPrepare,
     SchedulerQueue,

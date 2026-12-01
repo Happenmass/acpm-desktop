@@ -106,6 +106,89 @@ pub struct TranscriptionResponse {
     pub x_acpm_timing: Option<TimingMetrics>,
 }
 
+fn default_asr_stream_model() -> String {
+    "qwen3-asr-1.7b".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsrStreamStartRequest {
+    #[serde(default = "default_asr_stream_model")]
+    pub model: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsrStreamStartResponse {
+    pub session_id: String,
+    pub model: String,
+    pub sample_rate: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsrStreamChunkRequest {
+    #[serde(default = "default_asr_stream_model")]
+    pub model: String,
+    pub session_id: String,
+    pub pcm16_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsrStreamChunkResponse {
+    pub session_id: String,
+    pub confirmed_text: String,
+    pub provisional_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub decode_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsrStreamResetRequest {
+    #[serde(default = "default_asr_stream_model")]
+    pub model: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsrStreamFinishRequest {
+    #[serde(default = "default_asr_stream_model")]
+    pub model: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub pcm16_base64: Option<String>,
+    #[serde(default = "default_true")]
+    pub close_after: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsrStreamFinishResponse {
+    pub session_id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub decode_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsrStreamCloseRequest {
+    #[serde(default = "default_asr_stream_model")]
+    pub model: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AsrStreamStatusResponse {
+    pub session_id: String,
+    pub status: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeechRequest {
     pub model: String,
@@ -424,5 +507,41 @@ mod tests {
         assert_eq!(parsed.queue_ms, 0.0);
         assert_eq!(parsed.decode_ms, 123.4);
         assert_eq!(parsed.model_load_ms, None);
+    }
+
+    #[test]
+    fn asr_stream_dtos_roundtrip_and_default_model() {
+        let start: AsrStreamStartRequest =
+            serde_json::from_str(r#"{"prompt":"Hotwords: 言墨"}"#).expect("default start req");
+        assert_eq!(start.model, "qwen3-asr-1.7b");
+        assert_eq!(start.language, None);
+        assert_eq!(start.prompt.as_deref(), Some("Hotwords: 言墨"));
+
+        let finish_req: AsrStreamFinishRequest =
+            serde_json::from_str(r#"{"session_id":"s-1"}"#).expect("default finish req");
+        assert_eq!(finish_req.model, "qwen3-asr-1.7b");
+        assert_eq!(finish_req.session_id, "s-1");
+        assert!(finish_req.close_after);
+
+        let chunk_resp = AsrStreamChunkResponse {
+            session_id: "s-1".to_string(),
+            confirmed_text: "明天".to_string(),
+            provisional_text: "见".to_string(),
+            language: Some("Chinese".to_string()),
+            decode_ms: 18.5,
+        };
+        let round: AsrStreamChunkResponse =
+            serde_json::from_slice(&serde_json::to_vec(&chunk_resp).unwrap()).unwrap();
+        assert_eq!(round, chunk_resp);
+
+        let finish_resp = AsrStreamFinishResponse {
+            session_id: "s-1".to_string(),
+            text: "明天见。".to_string(),
+            language: Some("Chinese".to_string()),
+            decode_ms: 11.2,
+        };
+        let finish_round: AsrStreamFinishResponse =
+            serde_json::from_slice(&serde_json::to_vec(&finish_resp).unwrap()).unwrap();
+        assert_eq!(finish_round, finish_resp);
     }
 }

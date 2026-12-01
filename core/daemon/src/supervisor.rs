@@ -6,8 +6,10 @@ use crate::diagnostics::DiagnosticsStore;
 use crate::worker_client::{open_chat_stream, post_json, WorkerEndpoint};
 use acpm_pal::{HostProfile, RuntimePaths, SystemTelemetry};
 use acpm_protocol::{
-    ApiError, BudgetTier, Capability, ChatChoice, ChatCompletionRequest, ChatCompletionResponse,
-    ChatMessage, ComputeSlot, DiagnosticFailure, ErrorCode, FailureStage, MemoryPressure,
+    ApiError, AsrStreamChunkRequest, AsrStreamChunkResponse, AsrStreamCloseRequest,
+    AsrStreamFinishRequest, AsrStreamFinishResponse, AsrStreamResetRequest, AsrStreamStartRequest,
+    AsrStreamStartResponse, AsrStreamStatusResponse, BudgetTier, Capability, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
+    ComputeSlot, DiagnosticFailure, ErrorCode, FailureStage, MemoryPressure,
     ModelConfigOverrideSummary, ModelDownloadState, ModelStatusInfo, ModelVariant, PinPolicy,
     Priority, ResourceBudget, ResourceVector, SpeechBatchState, SpeechFileResponse, SpeechRequest,
     SystemConfigResponse, SystemStatusResponse, TimingMetrics, TranscriptSegment,
@@ -2724,6 +2726,644 @@ impl RuntimeSupervisor {
 
         self.transcribe_single_file(&resolved, &req, &ctx, started)
             .await
+    }
+
+    async fn acquire_running_worker_lease(
+        &self,
+        resolved: &ResolvedModel,
+        ctx: &RequestContext,
+        operation: &str,
+        mark_running: bool,
+    ) -> Result<Option<WorkerLease>, ApiError> {
+        let start = Instant::now();
+        let deadline = tokio::time::Instant::now() + self.inner.queue_timeout;
+
+        loop {
+            let existing = {
+                let workers = self.inner.workers.lock().unwrap();
+                workers.get(&resolved.entry.id).cloned()
+            };
+
+            let Some(worker) = existing else {
+                return Ok(None);
+            };
+
+            let wait_needed = {
+                let mut st = worker.mutable.lock().unwrap();
+                match st.state {
+                    WorkerState::Warm | WorkerState::Running => {
+                        if mark_running {
+                            st.in_flight += 1;
+                            st.state = WorkerState::Running;
+                        }
+                        st.last_active_at_ms = Utc::now().timestamp_millis();
+                        let mem = st
+                            .actual_memory
+                            .clone()
+                            .unwrap_or_else(|| worker.variant.footprint.clone());
+                        let state = st.state;
+                        drop(st);
+                        if mark_running {
+                            self.inner.emit_model_state(&worker.model_id, state, mem);
+                        }
+                        return Ok(Some(WorkerLease {
+                            inner: Arc::clone(&self.inner),
+                            worker,
+                            model_load_ms: 0.0,
+                        }));
+                    }
+                    WorkerState::Starting | WorkerState::Loading | WorkerState::Unloading => true,
+                    WorkerState::Stopped | WorkerState::Failed => {
+                        return Ok(None);
+                    }
+                }
+            };
+
+            if wait_needed {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(self.inner.record_failure(
+                        ctx,
+                        Some(&resolved.entry.id),
+                        operation,
+                        FailureStage::SchedulerQueue,
+                        ErrorCode::QueueTimeout,
+                        "WORKER_TRANSITION_TIMEOUT",
+                        "Timed out waiting for worker state transition.",
+                        None,
+                        start.elapsed().as_millis() as i64,
+                        None,
+                    ));
+                }
+                tokio::select! {
+                    _ = self.inner.state_notify.notified() => {}
+                    _ = tokio::time::sleep(rem) => {}
+                }
+            }
+        }
+    }
+
+    pub async fn start_asr_stream(
+        &self,
+        req: AsrStreamStartRequest,
+        ctx: RequestContext,
+    ) -> Result<AsrStreamStartResponse, ApiError> {
+        self.inner.record_caller(&ctx.caller);
+        let started = Instant::now();
+        let resolved = self.resolve_model(&req.model, None, &ctx, "asr_stream_start")?;
+        if resolved.entry.capability != Capability::Asr {
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&req.model),
+                "asr_stream_start",
+                FailureStage::HttpAdmission,
+                ErrorCode::InvalidRequest,
+                "CAPABILITY_MISMATCH",
+                &format!("Model '{}' is not an ASR model.", req.model),
+                None,
+                0,
+                None,
+            ));
+        }
+
+        let (_slot, _queue_ms) = self
+            .acquire_compute_slot(
+                resolved.variant.compute_slot,
+                &resolved.entry.id,
+                &ctx,
+                "asr_stream_start",
+            )
+            .await?;
+        let lease = self
+            .acquire_worker_lease(&resolved, &ctx, "asr_stream_start", true)
+            .await?;
+
+        let worker_body = serde_json::json!({
+            "model": resolved.entry.id,
+            "language": req.language,
+            "prompt": req.prompt,
+        });
+        let bytes = serde_json::to_vec(&worker_body).unwrap();
+        let resp = match post_json(
+            lease.endpoint(),
+            "/infer/asr/stream/start",
+            lease.token(),
+            &ctx.request_id,
+            &bytes,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let pid = lease.pid();
+                drop(lease);
+                self.discard_failed_worker(&resolved.entry.id).await;
+                return Err(self.inner.record_failure(
+                    &ctx,
+                    Some(&resolved.entry.id),
+                    "asr_stream_start",
+                    FailureStage::WorkerIo,
+                    ErrorCode::WorkerCrashed,
+                    "WORKER_IPC_FAILED",
+                    &err,
+                    None,
+                    started.elapsed().as_millis() as i64,
+                    Some(pid),
+                ));
+            }
+        };
+
+        if !(200..300).contains(&resp.status) {
+            let pid = lease.pid();
+            let err_msg = String::from_utf8_lossy(&resp.body).to_string();
+            let fatal = resp.status >= 500;
+            drop(lease);
+            if fatal {
+                self.discard_failed_worker(&resolved.entry.id).await;
+            }
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&resolved.entry.id),
+                "asr_stream_start",
+                FailureStage::Inference,
+                if fatal {
+                    ErrorCode::InferenceFailed
+                } else {
+                    ErrorCode::InvalidRequest
+                },
+                "WORKER_ASR_STREAM_START_FAILED",
+                &err_msg,
+                None,
+                started.elapsed().as_millis() as i64,
+                Some(pid),
+            ));
+        }
+
+        serde_json::from_slice(&resp.body).map_err(|e| {
+            self.inner.record_failure(
+                &ctx,
+                Some(&resolved.entry.id),
+                "asr_stream_start",
+                FailureStage::ResultValidation,
+                ErrorCode::InferenceFailed,
+                "INVALID_ASR_STREAM_JSON",
+                &format!("Failed parsing worker ASR stream start response: {e}"),
+                None,
+                started.elapsed().as_millis() as i64,
+                Some(lease.pid()),
+            )
+        })
+    }
+
+    pub async fn feed_asr_stream_chunk(
+        &self,
+        req: AsrStreamChunkRequest,
+        ctx: RequestContext,
+    ) -> Result<AsrStreamChunkResponse, ApiError> {
+        self.inner.record_caller(&ctx.caller);
+        let started = Instant::now();
+        let resolved = self.resolve_model(&req.model, None, &ctx, "asr_stream_chunk")?;
+        if resolved.entry.capability != Capability::Asr {
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&req.model),
+                "asr_stream_chunk",
+                FailureStage::HttpAdmission,
+                ErrorCode::InvalidRequest,
+                "CAPABILITY_MISMATCH",
+                &format!("Model '{}' is not an ASR model.", req.model),
+                None,
+                0,
+                None,
+            ));
+        }
+
+        let (_slot, _queue_ms) = self
+            .acquire_compute_slot(
+                resolved.variant.compute_slot,
+                &resolved.entry.id,
+                &ctx,
+                "asr_stream_chunk",
+            )
+            .await?;
+        let Some(lease) = self
+            .acquire_running_worker_lease(&resolved, &ctx, "asr_stream_chunk", true)
+            .await?
+        else {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                FailureStage::Inference,
+                "STREAM_NOT_FOUND",
+                "ASR stream session is not active.",
+                &ctx.request_id,
+            ));
+        };
+
+        let worker_body = serde_json::json!({
+            "session_id": req.session_id,
+            "pcm16_base64": req.pcm16_base64,
+        });
+        let bytes = serde_json::to_vec(&worker_body).unwrap();
+        let resp = match post_json(
+            lease.endpoint(),
+            "/infer/asr/stream/chunk",
+            lease.token(),
+            &ctx.request_id,
+            &bytes,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let pid = lease.pid();
+                drop(lease);
+                self.discard_failed_worker(&resolved.entry.id).await;
+                return Err(self.inner.record_failure(
+                    &ctx,
+                    Some(&resolved.entry.id),
+                    "asr_stream_chunk",
+                    FailureStage::WorkerIo,
+                    ErrorCode::WorkerCrashed,
+                    "WORKER_IPC_FAILED",
+                    &err,
+                    None,
+                    started.elapsed().as_millis() as i64,
+                    Some(pid),
+                ));
+            }
+        };
+
+        if resp.status == 404 {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                FailureStage::Inference,
+                "STREAM_NOT_FOUND",
+                "Unknown or expired ASR stream session.",
+                &ctx.request_id,
+            ));
+        }
+
+        if !(200..300).contains(&resp.status) {
+            let pid = lease.pid();
+            let err_msg = String::from_utf8_lossy(&resp.body).to_string();
+            let fatal = resp.status >= 500;
+            drop(lease);
+            if fatal {
+                self.discard_failed_worker(&resolved.entry.id).await;
+            }
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&resolved.entry.id),
+                "asr_stream_chunk",
+                FailureStage::Inference,
+                if fatal {
+                    ErrorCode::InferenceFailed
+                } else {
+                    ErrorCode::AudioValidationFailed
+                },
+                "WORKER_ASR_STREAM_CHUNK_FAILED",
+                &err_msg,
+                None,
+                started.elapsed().as_millis() as i64,
+                Some(pid),
+            ));
+        }
+
+        serde_json::from_slice(&resp.body).map_err(|e| {
+            self.inner.record_failure(
+                &ctx,
+                Some(&resolved.entry.id),
+                "asr_stream_chunk",
+                FailureStage::ResultValidation,
+                ErrorCode::InferenceFailed,
+                "INVALID_ASR_STREAM_JSON",
+                &format!("Failed parsing worker ASR stream chunk response: {e}"),
+                None,
+                started.elapsed().as_millis() as i64,
+                Some(lease.pid()),
+            )
+        })
+    }
+
+    pub async fn reset_asr_stream(
+        &self,
+        req: AsrStreamResetRequest,
+        ctx: RequestContext,
+    ) -> Result<AsrStreamStatusResponse, ApiError> {
+        self.inner.record_caller(&ctx.caller);
+        let started = Instant::now();
+        let resolved = self.resolve_model(&req.model, None, &ctx, "asr_stream_reset")?;
+        if resolved.entry.capability != Capability::Asr {
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&req.model),
+                "asr_stream_reset",
+                FailureStage::HttpAdmission,
+                ErrorCode::InvalidRequest,
+                "CAPABILITY_MISMATCH",
+                &format!("Model '{}' is not an ASR model.", req.model),
+                None,
+                0,
+                None,
+            ));
+        }
+
+        let (_slot, _queue_ms) = self
+            .acquire_compute_slot(
+                resolved.variant.compute_slot,
+                &resolved.entry.id,
+                &ctx,
+                "asr_stream_reset",
+            )
+            .await?;
+        let Some(lease) = self
+            .acquire_running_worker_lease(&resolved, &ctx, "asr_stream_reset", true)
+            .await?
+        else {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                FailureStage::Inference,
+                "STREAM_NOT_FOUND",
+                "ASR stream session is not active.",
+                &ctx.request_id,
+            ));
+        };
+
+        let worker_body = serde_json::json!({
+            "session_id": req.session_id,
+            "language": req.language,
+            "prompt": req.prompt,
+        });
+        let bytes = serde_json::to_vec(&worker_body).unwrap();
+        let resp = match post_json(
+            lease.endpoint(),
+            "/infer/asr/stream/reset",
+            lease.token(),
+            &ctx.request_id,
+            &bytes,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let pid = lease.pid();
+                drop(lease);
+                self.discard_failed_worker(&resolved.entry.id).await;
+                return Err(self.inner.record_failure(
+                    &ctx,
+                    Some(&resolved.entry.id),
+                    "asr_stream_reset",
+                    FailureStage::WorkerIo,
+                    ErrorCode::WorkerCrashed,
+                    "WORKER_IPC_FAILED",
+                    &err,
+                    None,
+                    started.elapsed().as_millis() as i64,
+                    Some(pid),
+                ));
+            }
+        };
+
+        if resp.status == 404 {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                FailureStage::Inference,
+                "STREAM_NOT_FOUND",
+                "Unknown or expired ASR stream session.",
+                &ctx.request_id,
+            ));
+        }
+
+        if !(200..300).contains(&resp.status) {
+            let pid = lease.pid();
+            let err_msg = String::from_utf8_lossy(&resp.body).to_string();
+            let fatal = resp.status >= 500;
+            drop(lease);
+            if fatal {
+                self.discard_failed_worker(&resolved.entry.id).await;
+            }
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&resolved.entry.id),
+                "asr_stream_reset",
+                FailureStage::Inference,
+                if fatal {
+                    ErrorCode::InferenceFailed
+                } else {
+                    ErrorCode::InvalidRequest
+                },
+                "WORKER_ASR_STREAM_RESET_FAILED",
+                &err_msg,
+                None,
+                started.elapsed().as_millis() as i64,
+                Some(pid),
+            ));
+        }
+
+        serde_json::from_slice(&resp.body).map_err(|e| {
+            self.inner.record_failure(
+                &ctx,
+                Some(&resolved.entry.id),
+                "asr_stream_reset",
+                FailureStage::ResultValidation,
+                ErrorCode::InferenceFailed,
+                "INVALID_ASR_STREAM_JSON",
+                &format!("Failed parsing worker ASR stream reset response: {e}"),
+                None,
+                started.elapsed().as_millis() as i64,
+                Some(lease.pid()),
+            )
+        })
+    }
+
+    pub async fn finish_asr_stream(
+        &self,
+        req: AsrStreamFinishRequest,
+        ctx: RequestContext,
+    ) -> Result<AsrStreamFinishResponse, ApiError> {
+        self.inner.record_caller(&ctx.caller);
+        let started = Instant::now();
+        let resolved = self.resolve_model(&req.model, None, &ctx, "asr_stream_finish")?;
+        if resolved.entry.capability != Capability::Asr {
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&req.model),
+                "asr_stream_finish",
+                FailureStage::HttpAdmission,
+                ErrorCode::InvalidRequest,
+                "CAPABILITY_MISMATCH",
+                &format!("Model '{}' is not an ASR model.", req.model),
+                None,
+                0,
+                None,
+            ));
+        }
+
+        let (_slot, _queue_ms) = self
+            .acquire_compute_slot(
+                resolved.variant.compute_slot,
+                &resolved.entry.id,
+                &ctx,
+                "asr_stream_finish",
+            )
+            .await?;
+        let Some(lease) = self
+            .acquire_running_worker_lease(&resolved, &ctx, "asr_stream_finish", true)
+            .await?
+        else {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                FailureStage::Inference,
+                "STREAM_NOT_FOUND",
+                "ASR stream session is not active.",
+                &ctx.request_id,
+            ));
+        };
+
+        let worker_body = serde_json::json!({
+            "session_id": req.session_id,
+            "pcm16_base64": req.pcm16_base64,
+            "close_after": req.close_after,
+        });
+        let bytes = serde_json::to_vec(&worker_body).unwrap();
+        let resp = match post_json(
+            lease.endpoint(),
+            "/infer/asr/stream/finish",
+            lease.token(),
+            &ctx.request_id,
+            &bytes,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let pid = lease.pid();
+                drop(lease);
+                self.discard_failed_worker(&resolved.entry.id).await;
+                return Err(self.inner.record_failure(
+                    &ctx,
+                    Some(&resolved.entry.id),
+                    "asr_stream_finish",
+                    FailureStage::WorkerIo,
+                    ErrorCode::WorkerCrashed,
+                    "WORKER_IPC_FAILED",
+                    &err,
+                    None,
+                    started.elapsed().as_millis() as i64,
+                    Some(pid),
+                ));
+            }
+        };
+
+        if resp.status == 404 {
+            return Err(ApiError::new(
+                ErrorCode::NotFound,
+                FailureStage::Inference,
+                "STREAM_NOT_FOUND",
+                "Unknown or expired ASR stream session.",
+                &ctx.request_id,
+            ));
+        }
+
+        if !(200..300).contains(&resp.status) {
+            let pid = lease.pid();
+            let err_msg = String::from_utf8_lossy(&resp.body).to_string();
+            let fatal = resp.status >= 500;
+            drop(lease);
+            if fatal {
+                self.discard_failed_worker(&resolved.entry.id).await;
+            }
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&resolved.entry.id),
+                "asr_stream_finish",
+                FailureStage::Inference,
+                if fatal {
+                    ErrorCode::InferenceFailed
+                } else {
+                    ErrorCode::AudioValidationFailed
+                },
+                "WORKER_ASR_STREAM_FINISH_FAILED",
+                &err_msg,
+                None,
+                started.elapsed().as_millis() as i64,
+                Some(pid),
+            ));
+        }
+
+        serde_json::from_slice(&resp.body).map_err(|e| {
+            self.inner.record_failure(
+                &ctx,
+                Some(&resolved.entry.id),
+                "asr_stream_finish",
+                FailureStage::ResultValidation,
+                ErrorCode::InferenceFailed,
+                "INVALID_ASR_STREAM_JSON",
+                &format!("Failed parsing worker ASR stream finish response: {e}"),
+                None,
+                started.elapsed().as_millis() as i64,
+                Some(lease.pid()),
+            )
+        })
+    }
+
+    pub async fn close_asr_stream(
+        &self,
+        req: AsrStreamCloseRequest,
+        ctx: RequestContext,
+    ) -> Result<AsrStreamStatusResponse, ApiError> {
+        self.inner.record_caller(&ctx.caller);
+        let resolved = self.resolve_model(&req.model, None, &ctx, "asr_stream_close")?;
+        if resolved.entry.capability != Capability::Asr {
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&req.model),
+                "asr_stream_close",
+                FailureStage::HttpAdmission,
+                ErrorCode::InvalidRequest,
+                "CAPABILITY_MISMATCH",
+                &format!("Model '{}' is not an ASR model.", req.model),
+                None,
+                0,
+                None,
+            ));
+        }
+
+        let (_slot, _queue_ms) = self
+            .acquire_compute_slot(
+                resolved.variant.compute_slot,
+                &resolved.entry.id,
+                &ctx,
+                "asr_stream_close",
+            )
+            .await?;
+        let Some(lease) = self
+            .acquire_running_worker_lease(&resolved, &ctx, "asr_stream_close", true)
+            .await?
+        else {
+            return Ok(AsrStreamStatusResponse {
+                session_id: req.session_id,
+                status: "closed".to_string(),
+            });
+        };
+
+        let worker_body = serde_json::json!({
+            "session_id": req.session_id,
+        });
+        let bytes = serde_json::to_vec(&worker_body).unwrap();
+        let _ = post_json(
+            lease.endpoint(),
+            "/infer/asr/stream/close",
+            lease.token(),
+            &ctx.request_id,
+            &bytes,
+        )
+        .await;
+
+        Ok(AsrStreamStatusResponse {
+            session_id: req.session_id,
+            status: "closed".to_string(),
+        })
     }
 
     pub async fn synthesize(

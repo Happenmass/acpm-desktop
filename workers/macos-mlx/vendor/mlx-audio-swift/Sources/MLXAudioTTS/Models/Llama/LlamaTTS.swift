@@ -1,0 +1,1054 @@
+//
+//  LlamaTTS.swift
+//  MLXAudio
+//
+//  Created by Prince Canuma on 02/01/2026.
+//
+
+import Foundation
+@preconcurrency import MLX
+import HuggingFace
+import Tokenizers
+import MLXAudioCore
+import MLXNN
+import MLXAudioCodecs
+
+// MARK: - Orpheus TTS Special Token IDs
+
+/// Orpheus-based tokenizer special tokens (for Llama-based TTS models)
+public enum OrpheusTokens {
+    public static let startOfHuman = 128259
+    public static let endOfHuman = 128260
+    public static let endOfText = 128009
+    public static let startOfSpeech = 128257
+    public static let endOfSpeech = 128258
+    public static let padToken = 128263
+    public static let audioStart = 128261
+    public static let audioEnd = 128262
+    public static let audioTokenOffset = 128266
+}
+
+// MARK: - Type Aliases (using shared types from MLXAudioCore)
+
+public typealias LlamaTTSError = AudioGenerationError
+public typealias LlamaTTSGenerationInfo = AudioGenerationInfo
+public typealias LlamaTTSGeneration = AudioGeneration
+
+// MARK: - SNAC Audio Codec Functions
+
+let orpheusDecodeWindowFrames = 32
+let orpheusDecodeContextFrames = 2
+let orpheusSegmentMaxChars = 300
+let orpheusSegmentMaxSentences = 8
+let orpheusMinMaxTokens = 1200
+let orpheusMaxTokensPerTextToken = 80
+let orpheusDefaultVoice = "tara"
+let orpheusSentenceEnd = try! NSRegularExpression(pattern: #"[.!?]["')\]]*\s+|[。！？]"#)
+let orpheusClauseEnd = try! NSRegularExpression(pattern: #"[,;:]\s+|[，；：、]"#)
+let orpheusWhitespace = try! NSRegularExpression(pattern: #"\s+"#)
+
+func orpheusLastCut(_ pattern: NSRegularExpression, in window: String, maxChars: Int, limit: Int? = nil) -> Int {
+    let cuts = pattern.matches(in: window, range: NSRange(window.startIndex..., in: window)).compactMap { match -> Int? in
+        let head = window[..<Range(match.range, in: window)!.upperBound]
+        let trimmed = head.trimmingCharacters(in: .whitespacesAndNewlines).count
+        return trimmed <= maxChars ? head.count : nil
+    }
+    return cuts.prefix(limit ?? cuts.count).last ?? 0
+}
+
+func orpheusVoicePrompts(_ prompts: [String], voice: String?, cloning: Bool) -> [String] {
+    guard let voice = voice ?? (cloning ? nil : orpheusDefaultVoice) else { return prompts }
+    return prompts.map { "\(voice): \($0)" }
+}
+
+/// Split text into pieces of at most `maxChars` and `maxSentences`, at sentence ends where it can.
+func orpheusSplitLongSegment(
+    _ text: String,
+    maxChars: Int = orpheusSegmentMaxChars,
+    maxSentences: Int = orpheusSegmentMaxSentences
+) -> [String] {
+    var segments: [String] = []
+    var rest = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    while rest.count > maxChars
+        || orpheusSentenceEnd.numberOfMatches(in: rest, range: NSRange(rest.startIndex..., in: rest)) >= maxSentences {
+        let window = String(rest.prefix(maxChars + 1))
+        var cut = orpheusLastCut(orpheusSentenceEnd, in: window, maxChars: maxChars, limit: maxSentences)
+        if cut == 0 { cut = orpheusLastCut(orpheusClauseEnd, in: window, maxChars: maxChars) }
+        if cut == 0 { cut = orpheusLastCut(orpheusWhitespace, in: window, maxChars: maxChars) }
+        if cut == 0 { cut = maxChars }
+        segments.append(rest.prefix(cut).trimmingCharacters(in: .whitespacesAndNewlines))
+        rest = rest.dropFirst(cut).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if !rest.isEmpty {
+        segments.append(rest)
+    }
+    return segments
+}
+
+/// Decode frames a window at a time, keeping only each window's own samples.
+func llamaDecodeWindowed(
+    layers: [MLXArray],
+    samplesPerFrame: Int,
+    decode: ([MLXArray]) -> MLXArray
+) -> MLXArray {
+    let numFrames = layers[0].dim(1)
+    var chunks: [MLXArray] = []
+    for start in stride(from: 0, to: numFrames, by: orpheusDecodeWindowFrames) {
+        let end = min(start + orpheusDecodeWindowFrames, numFrames)
+        let first = max(0, start - orpheusDecodeContextFrames)
+        let last = min(numFrames, end + orpheusDecodeContextFrames)
+        let window = layers.enumerated().map { index, layer in
+            layer[0..., (first << index)..<(last << index)]
+        }
+        let audio = decode(window).squeezed()
+        let chunk = audio[((start - first) * samplesPerFrame)..<((end - first) * samplesPerFrame)]
+        eval(chunk)
+        Memory.clearCache()
+        chunks.append(chunk)
+    }
+    return concatenated(chunks, axis: 0)
+}
+
+/// Decode SNAC audio codes to waveform.
+func llamaDecodeAudioFromCodes(codeList: [Int], snacModel: SNAC) -> MLXArray {
+    var layer1: [Int] = []
+    var layer2: [Int] = []
+    var layer3: [Int] = []
+
+    let numGroups = (codeList.count + 1) / 7
+
+    for i in 0..<numGroups {
+        let baseIdx = 7 * i
+
+        layer1.append(codeList[baseIdx])
+        layer2.append(codeList[baseIdx + 1] - 4096)
+        layer3.append(codeList[baseIdx + 2] - (2 * 4096))
+        layer3.append(codeList[baseIdx + 3] - (3 * 4096))
+        layer2.append(codeList[baseIdx + 4] - (4 * 4096))
+        layer3.append(codeList[baseIdx + 5] - (5 * 4096))
+        layer3.append(codeList[baseIdx + 6] - (6 * 4096))
+    }
+
+    let codes = [
+        MLXArray(layer1).expandedDimensions(axis: 0),
+        MLXArray(layer2).expandedDimensions(axis: 0),
+        MLXArray(layer3).expandedDimensions(axis: 0)
+    ]
+
+    return llamaDecodeWindowed(
+        layers: codes,
+        samplesPerFrame: snacModel.hopLength * snacModel.vqStrides[0],
+        decode: snacModel.decode
+    )
+}
+
+/// Encode audio waveform to SNAC codes.
+func llamaEncodeAudioToCodes(audio: MLXArray, snacModel: SNAC) -> MLXArray {
+    // Add batch and channel dimensions: [samples] -> [1, 1, samples]
+    let audioExpanded = audio
+        .expandedDimensions(axis: 0)
+        .expandedDimensions(axis: 0)
+
+    let codes = snacModel.encode(audioExpanded)
+
+    let layer1 = codes[0].squeezed(axis: 0).asArray(Int.self)
+    let layer2 = codes[1].squeezed(axis: 0).asArray(Int.self)
+    let layer3 = codes[2].squeezed(axis: 0).asArray(Int.self)
+
+    var codeList: [Int] = []
+    let numGroups = layer1.count
+
+    for i in 0..<numGroups {
+        codeList.append(layer1[i])
+        codeList.append(layer2[2 * i] + 4096)
+        codeList.append(layer3[4 * i] + 2 * 4096)
+        codeList.append(layer3[4 * i + 1] + 3 * 4096)
+        codeList.append(layer2[2 * i + 1] + 4 * 4096)
+        codeList.append(layer3[4 * i + 2] + 5 * 4096)
+        codeList.append(layer3[4 * i + 3] + 6 * 4096)
+    }
+
+    return MLXArray(codeList).expandedDimensions(axis: 0)
+}
+
+// MARK: - Llama3 Scaled RoPE
+
+/// Llama3-style scaled RoPE using MLXFast.RoPE with custom frequencies.
+/// This matches the Python mlx-lm Llama3RoPE implementation exactly.
+private class Llama3ScaledRoPE: Module {
+    let dims: Int
+    let traditional: Bool
+
+    /// Pre-computed scaled frequencies for Llama3-style RoPE
+    private let _freqs: MLXArray
+
+    init(
+        dims: Int,
+        traditional: Bool = false,
+        base: Float = 500000.0,
+        scaleFactor: Float = 32.0,
+        lowFreqFactor: Float = 1.0,
+        highFreqFactor: Float = 4.0,
+        oldContextLen: Float = 8192.0
+    ) {
+        precondition(dims % 2 == 0, "RoPE dims must be even")
+        self.dims = dims
+        self.traditional = traditional
+
+        // Compute Llama3-scaled frequencies exactly like Python mlx-lm
+        // Python: freqs = base ** (mx.arange(0, dims, 2) / dims)
+        let indices = MLXArray(stride(from: 0, to: dims, by: 2)).asType(.float32)
+        let exponents = indices / MLXArray(Float(dims))
+        var freqs = MLX.pow(MLXArray(base), exponents)  // base^(i/d), NOT negative!
+
+        // Compute wavelengths: wavelens = 2 * pi * freqs
+        let wavelens = MLXArray(2.0 * Float.pi) * freqs
+
+        // Threshold wavelengths
+        let lowFreqWavelen = oldContextLen / lowFreqFactor   // e.g., 8192 / 1 = 8192
+        let highFreqWavelen = oldContextLen / highFreqFactor // e.g., 8192 / 4 = 2048
+
+        // Scale LOW frequencies (long wavelengths > lowFreqWavelen)
+        // Python: freqs = mx.where(wavelens > low_freq_wavelen, freqs * factor, freqs)
+        freqs = MLX.where(wavelens .> MLXArray(lowFreqWavelen), freqs * scaleFactor, freqs)
+
+        // Identify MEDIUM frequencies (wavelens > highFreqWavelen AND wavelens < lowFreqWavelen)
+        let isMediumFreq = logicalAnd(wavelens .> MLXArray(highFreqWavelen), wavelens .< MLXArray(lowFreqWavelen))
+
+        // Compute smooth interpolation factors
+        // Python: smooth_factors = (old_context_len / wavelens - low_freq_factor) / (high_freq_factor - low_freq_factor)
+        let smoothFactors = (MLXArray(oldContextLen) / wavelens - MLXArray(lowFreqFactor))
+            / MLXArray(highFreqFactor - lowFreqFactor)
+
+        // Compute smooth frequencies
+        // Python: smooth_freqs = freqs / ((1 - smooth_factors) / factor + smooth_factors)
+        let denominator = (MLXArray(1.0) - smoothFactors) / MLXArray(scaleFactor) + smoothFactors
+        let smoothFreqs = freqs / denominator
+
+        // Final frequencies: use smooth for medium, keep (scaled) freqs for low/high
+        // Python: self._freqs = mx.where(is_medium_freq, smooth_freqs, freqs)
+        self._freqs = MLX.where(isMediumFreq, smoothFreqs, freqs)
+
+        super.init()
+    }
+
+    convenience init(dims: Int, config: LlamaTTSConfiguration) {
+        let base = config.ropeTheta
+        let rs = config.ropeScaling
+
+        func num(_ k: String, _ d: Float) -> Float {
+            guard let v = rs?[k] else { return d }
+            switch v {
+            case .float(let x): return Float(x)
+            case .int(let x): return Float(x)
+            case .string(let s): return Float(s) ?? d
+            default:
+                assertionFailure("unexpected value for \(k): \(v)")
+                return d
+            }
+        }
+
+        self.init(
+            dims: dims,
+            traditional: config.ropeTraditional,
+            base: base,
+            scaleFactor: num("factor", 32.0),
+            lowFreqFactor: num("low_freq_factor", 1.0),
+            highFreqFactor: num("high_freq_factor", 4.0),
+            oldContextLen: num("original_max_position_embeddings", 8192.0)
+        )
+    }
+
+    func callAsFunction(_ x: MLXArray, offset: Int? = nil) -> MLXArray {
+        // Use MLXFast.RoPE with custom frequencies, exactly like Python:
+        // return mx.fast.rope(x, self.dims, traditional=self.traditional,
+        //                     base=None, scale=1.0, offset=offset, freqs=self._freqs)
+        return MLXFast.RoPE(
+            x,
+            dimensions: dims,
+            traditional: traditional,
+            base: nil,  // Use custom freqs instead
+            scale: 1.0,
+            offset: offset ?? 0,
+            freqs: _freqs
+        )
+    }
+}
+
+// MARK: - Attention
+
+private class LlamaTTSAttention: Module {
+    let args: LlamaTTSConfiguration
+    let scale: Float
+
+    @ModuleInfo(key: "q_proj") var wq: Linear
+    @ModuleInfo(key: "k_proj") var wk: Linear
+    @ModuleInfo(key: "v_proj") var wv: Linear
+    @ModuleInfo(key: "o_proj") var wo: Linear
+
+    let rope: Llama3ScaledRoPE
+
+    init(_ args: LlamaTTSConfiguration) {
+        self.args = args
+
+        let dim = args.hiddenSize
+        let heads = args.attentionHeads
+        let kvHeads = args.kvHeads
+
+        let headDim = args.resolvedHeadDimensions
+        self.scale = pow(Float(headDim), -0.5)
+
+        self._wq.wrappedValue = Linear(dim, heads * headDim, bias: args.attentionBias)
+        self._wk.wrappedValue = Linear(dim, kvHeads * headDim, bias: args.attentionBias)
+        self._wv.wrappedValue = Linear(dim, kvHeads * headDim, bias: args.attentionBias)
+        self._wo.wrappedValue = Linear(heads * headDim, dim, bias: args.attentionBias)
+
+        self.rope = Llama3ScaledRoPE(dims: headDim, config: args)
+    }
+
+    func callAsFunction(
+        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
+    ) -> MLXArray {
+        let (B, L) = (x.dim(0), x.dim(1))
+
+        var queries = wq(x)
+        var keys = wk(x)
+        var values = wv(x)
+
+        queries = queries.reshaped(B, L, args.attentionHeads, -1).transposed(0, 2, 1, 3)
+        keys = keys.reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
+        values = values.reshaped(B, L, args.kvHeads, -1).transposed(0, 2, 1, 3)
+
+        if let cache {
+            queries = rope(queries, offset: cache.offset)
+            keys = rope(keys, offset: cache.offset)
+            (keys, values) = cache.update(keys: keys, values: values)
+        } else {
+            queries = rope(queries)
+            keys = rope(keys)
+        }
+
+        let output = MLXFast.scaledDotProductAttention(
+            queries: queries,
+            keys: keys,
+            values: values,
+            scale: scale,
+            mask: mask
+        ).transposed(0, 2, 1, 3).reshaped(B, L, -1)
+
+        return wo(output)
+    }
+}
+
+// MARK: - MLP
+
+private class LlamaTTSMLP: Module {
+    @ModuleInfo(key: "gate_proj") var gate: Linear
+    @ModuleInfo(key: "down_proj") var down: Linear
+    @ModuleInfo(key: "up_proj") var up: Linear
+
+    init(_ args: LlamaTTSConfiguration) {
+        self._gate.wrappedValue = Linear(args.hiddenSize, args.intermediateSize, bias: args.mlpBias)
+        self._down.wrappedValue = Linear(args.intermediateSize, args.hiddenSize, bias: args.mlpBias)
+        self._up.wrappedValue = Linear(args.hiddenSize, args.intermediateSize, bias: args.mlpBias)
+    }
+
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
+        return down(silu(gate(x)) * up(x))
+    }
+}
+
+// MARK: - Transformer Block
+
+private class LlamaTTSTransformerBlock: Module {
+    @ModuleInfo(key: "self_attn") var attention: LlamaTTSAttention
+    @ModuleInfo(key: "mlp") var mlp: LlamaTTSMLP
+
+    @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
+    @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
+
+    init(_ args: LlamaTTSConfiguration) {
+        self._attention.wrappedValue = LlamaTTSAttention(args)
+        self._mlp.wrappedValue = LlamaTTSMLP(args)
+        self._inputLayerNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        self._postAttentionLayerNorm.wrappedValue = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+    }
+
+    func callAsFunction(
+        _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?
+    ) -> MLXArray {
+        var r = attention(inputLayerNorm(x), mask: mask, cache: cache)
+        let h = x + r
+        r = mlp(postAttentionLayerNorm(h))
+        return h + r
+    }
+}
+
+// MARK: - Inner Model
+
+private class LlamaTTSModelInner: Module {
+    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+
+    fileprivate let layers: [LlamaTTSTransformerBlock]
+    let norm: RMSNorm
+
+    init(_ args: LlamaTTSConfiguration) {
+        precondition(args.vocabularySize > 0)
+
+        self._embedTokens.wrappedValue = Embedding(
+            embeddingCount: args.vocabularySize,
+            dimensions: args.hiddenSize
+        )
+
+        self.layers = (0..<args.hiddenLayers)
+            .map { _ in LlamaTTSTransformerBlock(args) }
+
+        self.norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+    }
+
+    func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
+        var h = embedTokens(inputs)
+
+        let mask = createAttentionMask(h: h, cache: cache?.first)
+
+        for (i, layer) in layers.enumerated() {
+            h = layer(h, mask: mask, cache: cache?[i])
+        }
+
+        return norm(h)
+    }
+}
+
+// MARK: - Main TTS Model
+
+/// Llama-based TTS model for Orpheus and similar architectures.
+///
+/// This model generates audio from text using SNAC audio codec tokens.
+/// It supports voice cloning and streaming generation.
+public class LlamaTTSModel: Module, KVCacheDimensionProvider, SpeechGenerationModel, @unchecked Sendable {
+    public let vocabularySize: Int
+    public let kvHeads: [Int]
+    public var tokenizer: Tokenizers.Tokenizer?
+    public var _snacModel: SNAC?
+
+    private let model: LlamaTTSModelInner
+    let configuration: LlamaTTSConfiguration
+
+    @ModuleInfo(key: "lm_head") var lmHead: Linear?
+
+    public var numLayers: Int {
+        return configuration.hiddenLayers
+    }
+
+    public init(_ args: LlamaTTSConfiguration) {
+        self.configuration = args
+        self.vocabularySize = args.vocabularySize
+        self.kvHeads = (0..<args.hiddenLayers).map { _ in args.kvHeads }
+        self.model = LlamaTTSModelInner(args)
+
+        if !args.tieWordEmbeddings {
+            self._lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabularySize, bias: false)
+        }
+    }
+
+    // MARK: - Parse Output
+
+    /// Parse generated tokens to extract audio codes.
+    public func parseOutput(_ inputIds: MLXArray) -> [[Int]] {
+        let tokenToFind = OrpheusTokens.startOfSpeech
+        let tokenToRemove = OrpheusTokens.endOfSpeech
+
+        // Find last occurrence of START_OF_SPEECH token
+        let mask = inputIds .== tokenToFind
+        var lastOccurrenceIdx: Int? = nil
+
+        for i in 0..<mask.shape[0] {
+            for j in 0..<mask.shape[1] {
+                if mask[i, j].item(Int.self) != 0 {
+                    lastOccurrenceIdx = j
+                }
+            }
+        }
+
+        var croppedTensor: MLXArray
+
+        if let idx = lastOccurrenceIdx {
+            croppedTensor = inputIds[0..., (idx + 1)...]
+        } else {
+            croppedTensor = inputIds
+        }
+
+        // Process each row
+        var processedRows: [MLXArray] = []
+
+        for i in 0..<croppedTensor.shape[0] {
+            let row = croppedTensor[i]
+            let rowList = row.asArray(Int.self)
+
+            // Filter out END_OF_SPEECH tokens
+            let maskedRow = rowList.filter { $0 != tokenToRemove }
+            processedRows.append(MLXArray(maskedRow))
+        }
+
+        // Create code lists
+        var codeLists: [[Int]] = []
+
+        for row in processedRows {
+            let rowLength = row.shape[0]
+            let newLength = (rowLength / 7) * 7
+            let trimmedRow = row[0..<newLength]
+
+            // Subtract audio token offset from each token
+            let trimmedList = trimmedRow.asArray(Int.self)
+            let codeList = trimmedList.map { $0 - OrpheusTokens.audioTokenOffset }
+            codeLists.append(codeList)
+        }
+
+        return codeLists
+    }
+
+    // MARK: - Prepare Input IDs
+
+    /// Prepare input token IDs for generation.
+    ///
+    /// - Parameters:
+    ///   - prompts: Array of text prompts
+    ///   - voice: Optional voice identifier (e.g., "tara")
+    ///   - refAudio: Optional reference audio for voice cloning
+    ///   - refText: Optional transcript of reference audio
+    /// - Returns: Tuple of (input IDs, attention mask)
+    public func prepareInputIds(
+        prompts: [String],
+        voice: String? = nil,
+        refAudio: MLXArray? = nil,
+        refText: String? = nil
+    ) -> (MLXArray, MLXArray) {
+
+        var audioInputIds: MLXArray?
+        var audioTranscriptIds: MLXArray?
+
+        // Handle reference audio and text for voice cloning
+        if let refAudio = refAudio, let refText = refText {
+            print("\u{001B}[93mWARNING: Audio cloning doesn't work reliably on Orpheus.\u{001B}[0m")
+            print("A known issue affecting Torch and MLX versions.")
+
+            guard let snacModel = self._snacModel else {
+                fatalError("SNAC model not loaded. Call post_load_hook first.")
+            }
+
+            let codes = llamaEncodeAudioToCodes(audio: refAudio, snacModel: snacModel)
+            audioInputIds = codes + OrpheusTokens.audioTokenOffset
+            let encodedIds = tokenizer!.encode(text: refText)
+            audioTranscriptIds = MLXArray(encodedIds.map { Int32($0) }).expandedDimensions(axis: 0)
+        }
+
+        // Apply voice prefix if provided
+        let modifiedPrompts = orpheusVoicePrompts(prompts, voice: voice, cloning: audioInputIds != nil)
+
+        // Define special tokens
+        let startToken = MLXArray([Int32(OrpheusTokens.startOfHuman)]).expandedDimensions(axis: 0)
+        let endTokens = MLXArray([
+            Int32(OrpheusTokens.endOfText),
+            Int32(OrpheusTokens.endOfHuman)
+        ]).expandedDimensions(axis: 0)
+
+        // Encode all prompts
+        var promptInputIds: [MLXArray] = []
+        for prompt in modifiedPrompts {
+            let encodedIds = tokenizer!.encode(text: prompt)
+            let encoded = MLXArray(encodedIds.map { Int32($0) }).expandedDimensions(axis: 0)
+            promptInputIds.append(encoded)
+        }
+
+        // Prepare batch with padding
+        var batchInputIds: [MLXArray] = []
+        let padToken = MLXArray([Int32(OrpheusTokens.padToken)])
+        let maxLen = promptInputIds.map { $0.shape[1] }.max() ?? 0
+
+        for inputIds in promptInputIds {
+            var modifiedInputIds: [MLXArray] = []
+
+            // Add padding if needed
+            let paddingLen = maxLen - inputIds.shape[1]
+            if paddingLen > 0 {
+                let padding = repeated(padToken, count: paddingLen, axis: 0)
+                    .expandedDimensions(axis: 0)
+                modifiedInputIds.append(padding)
+            }
+
+            // Add reference audio and transcript if provided
+            if let audioInputIds = audioInputIds, let audioTranscriptIds = audioTranscriptIds {
+                let audioStartTokens = MLXArray([
+                    Int32(OrpheusTokens.audioStart),
+                    Int32(OrpheusTokens.startOfSpeech)
+                ]).expandedDimensions(axis: 0)
+
+                let audioEndTokens = MLXArray([
+                    Int32(OrpheusTokens.endOfSpeech),
+                    Int32(OrpheusTokens.audioEnd)
+                ]).expandedDimensions(axis: 0)
+
+                let refInputIds = concatenated([
+                    startToken,
+                    audioTranscriptIds,
+                    endTokens,
+                    audioStartTokens,
+                    audioInputIds,
+                    audioEndTokens
+                ], axis: 1)
+
+                modifiedInputIds.append(refInputIds)
+            }
+
+            // Add prompt with start/end tokens: [SOH] prompt [EOT] [EOH]
+            let onePromptInputIds = concatenated([
+                startToken,
+                inputIds,
+                endTokens
+            ], axis: 1)
+
+            modifiedInputIds.append(onePromptInputIds)
+
+            // Concatenate all parts for this prompt
+            let fullInputIds = concatenated(modifiedInputIds, axis: 1)
+            batchInputIds.append(fullInputIds)
+        }
+
+        // Concatenate all prompts in batch
+        let finalBatchInputIds = concatenated(batchInputIds, axis: 0)
+
+        // Create attention mask (False for pad tokens, True otherwise)
+        let batchMask = finalBatchInputIds .!= padToken
+
+        return (finalBatchInputIds, batchMask)
+    }
+
+    // MARK: - Forward Pass
+
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]? = nil) -> MLXArray {
+        var out = model(inputs, cache: cache)
+
+        if let lmHead {
+            out = lmHead(out)
+        } else {
+            out = model.embedTokens.asLinear(out)
+        }
+
+        return out
+    }
+
+    public var sampleRate: Int {
+        return configuration.sampleRate
+    }
+
+    public var defaultGenerationParameters: GenerateParameters {
+        GenerateParameters(
+            maxTokens: nil,
+            temperature: 0.6,
+            topP: 0.8,
+            repetitionPenalty: 1.3,
+            repetitionContextSize: 20
+        )
+    }
+
+    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        var weights = weights.filter {
+            !$0.key.contains("self_attn.rotary_emb.inv_freq")
+        }
+
+        if configuration.tieWordEmbeddings {
+            weights["lm_head.weight"] = nil
+        }
+
+        return weights
+    }
+
+    public func post_load_hook(model: LlamaTTSModel, modelDir: URL, cache: HubCache = .default) async throws {
+        if model.tokenizer == nil {
+            model.tokenizer = try await AutoTokenizer.from(modelFolder: modelDir)
+        }
+        if model._snacModel == nil {
+            model._snacModel = try await SNAC.fromPretrained("mlx-community/snac_24khz", cache: cache)
+        }
+    }
+
+    public func makeCache() -> sending [KVCache] {
+        return (0..<configuration.hiddenLayers).map { _ in
+            KVCacheSimple()
+        }
+    }
+
+    public func generate(
+        text: String,
+        voice: String?,
+        refAudio: MaterializedArray?,
+        refText: String?,
+        language _: String?,
+        generationParameters: GenerateParameters
+    ) async throws -> MaterializedArray {
+        try await generate(
+            text: text,
+            voice: voice,
+            refAudio: refAudio,
+            refText: refText,
+            cache: nil,
+            parameters: generationParameters
+        )
+    }
+
+    public func generateStream(
+        text: String,
+        voice: String?,
+        refAudio: MaterializedArray?,
+        refText: String?,
+        language _: String?,
+        generationParameters: GenerateParameters
+    ) -> AsyncThrowingStream<AudioGeneration, Error> {
+        generateStream(
+            text: text,
+            voice: voice,
+            refAudio: refAudio,
+            refText: refText,
+            cache: nil,
+            parameters: generationParameters
+        )
+    }
+
+    // MARK: - Generation
+
+    private struct SegmentOutput {
+        let audio: MLXArray
+        let promptTokenCount: Int
+        let tokenCount: Int
+        let prefillTime: TimeInterval
+        let generateTime: TimeInterval
+    }
+
+    private func generateSegment(
+        prompt: String,
+        voice: String?,
+        refAudio: MaterializedArray?,
+        refText: String?,
+        cache: [KVCache],
+        snacModel: SNAC,
+        parameters: GenerateParameters,
+        onToken: (Int) -> Void = { _ in }
+    ) throws -> SegmentOutput {
+        let (inputIds, _) = prepareInputIds(
+            prompts: [prompt],
+            voice: voice,
+            refAudio: refAudio,
+            refText: refText
+        )
+
+        let sampler = parameters.sampler()
+        var processor = parameters.processor()
+        processor?.prompt(inputIds.squeezed(axis: 0))
+
+        var generatedTokens = inputIds.squeezed(axis: 0).asArray(Int32.self)
+
+        let maxTokens = parameters.maxTokens ?? max(
+            orpheusMinMaxTokens,
+            orpheusMaxTokensPerTextToken * tokenizer!.encode(text: prompt).count
+        )
+        var reachedEndOfSpeech = false
+        var tokenCount = 0
+
+        let startTime = Date()
+        var logits = self(inputIds, cache: cache)
+        let prefillTime = Date().timeIntervalSince(startTime)
+        let generateStartTime = Date()
+
+        for i in 0..<maxTokens {
+            try Task.checkCancellation()
+            let tokenValue: Int = autoreleasepool {
+                var lastLogits = logits[0..., -1, 0...]
+                lastLogits = processor?.process(logits: lastLogits) ?? lastLogits
+
+                let nextToken = sampler.sample(logits: lastLogits)
+                processor?.didSample(token: nextToken)
+
+                let value = nextToken.item(Int.self)
+
+                if value != OrpheusTokens.endOfSpeech {
+                    logits = self(nextToken.reshaped([1, 1]), cache: cache)
+                    eval(logits)
+                }
+
+                return value
+            }
+
+            tokenCount += 1
+            onToken(tokenValue)
+
+            if tokenValue == OrpheusTokens.endOfSpeech {
+                reachedEndOfSpeech = true
+                break
+            }
+
+            generatedTokens.append(Int32(tokenValue))
+
+            if i % 50 == 0 {
+                Memory.clearCache()
+            }
+        }
+
+        if !reachedEndOfSpeech {
+            print("Orpheus reached maxTokens (\(maxTokens)) before the end of speech, so the audio is cut short.")
+        }
+
+        Memory.clearCache()
+        try Task.checkCancellation()
+        let generateTime = Date().timeIntervalSince(generateStartTime)
+
+        let codeLists = parseOutput(MLXArray(generatedTokens).expandedDimensions(axis: 0))
+        guard let codeList = codeLists.first, !codeList.isEmpty else {
+            throw LlamaTTSError.generationFailed("No audio codes generated")
+        }
+
+        let audio = llamaDecodeAudioFromCodes(codeList: codeList, snacModel: snacModel)
+        audio.eval()
+        return SegmentOutput(
+            audio: audio,
+            promptTokenCount: inputIds.shape[1],
+            tokenCount: tokenCount,
+            prefillTime: prefillTime,
+            generateTime: generateTime
+        )
+    }
+
+    /// Generate audio from text.
+    ///
+    /// - Parameters:
+    ///   - text: The text to synthesize
+    ///   - voice: Optional voice identifier (e.g., "tara")
+    ///   - refAudio: Optional reference audio for voice cloning
+    ///   - refText: Optional transcript of reference audio
+    ///   - cache: Optional reusable cache container; calls sharing it are serialized
+    ///   - parameters: Generation parameters
+    /// - Returns: Generated audio as an immutable MaterializedArray
+    public func generate(
+        text: String,
+        voice: String? = nil,
+        refAudio: MaterializedArray? = nil,
+        refText: String? = nil,
+        cache: TTSGenerationCache? = nil,
+        parameters: GenerateParameters = GenerateParameters(
+            maxTokens: nil,
+            temperature: 0.6,
+            topP: 0.8,
+            repetitionPenalty: 1.3,
+            repetitionContextSize: 20
+        )
+    ) async throws -> MaterializedArray {
+        let result = try await (cache ?? TTSGenerationCache()).withCache(
+            model: self, makeCache: { self.makeCache() }
+        ) { cache in
+            guard let snacModel = _snacModel else {
+                throw LlamaTTSError.modelNotInitialized("SNAC model not loaded")
+            }
+            guard tokenizer != nil else {
+                throw LlamaTTSError.modelNotInitialized("Tokenizer not loaded")
+            }
+
+            // Prepare input
+            let prompt = text.replacingOccurrences(of: "\\n", with: "\n")
+                .replacingOccurrences(of: "\\t", with: "\t")
+
+            var chunks: [MLXArray] = []
+            for (index, segment) in orpheusSplitLongSegment(prompt).enumerated() {
+                let output = try generateSegment(
+                    prompt: segment,
+                    voice: voice,
+                    refAudio: refAudio,
+                    refText: refText,
+                    cache: index == 0 ? cache : makeCache(),
+                    snacModel: snacModel,
+                    parameters: parameters
+                )
+                chunks.append(output.audio)
+            }
+            let audio = concatenated(chunks, axis: 0)
+            audio.eval()
+
+            Memory.clearCache()
+
+            return audio.materialized()
+        }
+        return result
+    }
+
+    /// Generate audio with streaming token output.
+    ///
+    /// - Parameters:
+    ///   - text: The text to synthesize
+    ///   - voice: Optional voice identifier
+    ///   - refAudio: Optional reference audio for voice cloning
+    ///   - refText: Optional transcript of reference audio
+    ///   - cache: Optional reusable cache container; calls sharing it are serialized
+    ///   - parameters: Generation parameters
+    /// - Returns: AsyncThrowingStream of generation events
+    public func generateStream(
+        text: String,
+        voice: String? = nil,
+        refAudio: MaterializedArray? = nil,
+        refText: String? = nil,
+        cache: TTSGenerationCache? = nil,
+        parameters: GenerateParameters = GenerateParameters(
+            maxTokens: nil,
+            temperature: 0.6,
+            topP: 0.8,
+            repetitionPenalty: 1.3,
+            repetitionContextSize: 20
+        )
+    ) -> sending AsyncThrowingStream<LlamaTTSGeneration, Error> {
+        let (stream, continuation) = AsyncThrowingStream<LlamaTTSGeneration, Error>.makeStream()
+        let task = Task { @Sendable [weak self] in
+            guard let self else {
+                continuation.finish(throwing: CancellationError())
+                return
+            }
+
+            do {
+                try await (cache ?? TTSGenerationCache()).withCache(
+                    model: self, makeCache: { self.makeCache() }
+                ) { cache in
+                    guard let snacModel = self._snacModel else {
+                        throw LlamaTTSError.modelNotInitialized("SNAC model not loaded")
+                    }
+                    guard self.tokenizer != nil else {
+                        throw LlamaTTSError.modelNotInitialized("Tokenizer not loaded")
+                    }
+
+                    let prompt = text.replacingOccurrences(of: "\\n", with: "\n")
+                        .replacingOccurrences(of: "\\t", with: "\t")
+
+                    var chunks: [MLXArray] = []
+                    var promptTokenCount = 0
+                    var tokenCount = 0
+                    var prefillTime: TimeInterval = 0
+                    var generateTime: TimeInterval = 0
+                    for (index, segment) in orpheusSplitLongSegment(prompt).enumerated() {
+                        let output = try self.generateSegment(
+                            prompt: segment,
+                            voice: voice,
+                            refAudio: refAudio,
+                            refText: refText,
+                            cache: index == 0 ? cache : self.makeCache(),
+                            snacModel: snacModel,
+                            parameters: parameters
+                        ) { continuation.yield(.token($0)) }
+                        chunks.append(output.audio)
+                        promptTokenCount += output.promptTokenCount
+                        tokenCount += output.tokenCount
+                        prefillTime += output.prefillTime
+                        generateTime += output.generateTime
+                    }
+                    let audio = concatenated(chunks, axis: 0)
+                    audio.eval()
+
+                    Memory.clearCache()
+
+                    // Yield completion info
+                    let info = LlamaTTSGenerationInfo(
+                        promptTokenCount: promptTokenCount,
+                        generationTokenCount: tokenCount,
+                        prefillTime: prefillTime,
+                        generateTime: generateTime,
+                        tokensPerSecond: Double(tokenCount) / generateTime,
+                        peakMemoryUsage: Double(Memory.peakMemory) / 1e9
+                    )
+                    continuation.yield(.info(info))
+
+                    // Yield final audio
+                    continuation.yield(.audio(audio))
+
+                }
+                continuation.finish()
+            } catch {
+                continuation.finish(throwing: error)
+            }
+        }
+        continuation.onTermination = { @Sendable _ in task.cancel() }
+        return stream
+    }
+
+    // MARK: - Loading
+
+    /// Load a pre-trained Llama TTS model from Hugging Face Hub.
+    ///
+    /// - Parameter modelRepo: The model repository ID (e.g., "mlx-community/orpheus-3b-0.1-ft-bf16")
+    /// - Returns: The loaded model
+    public static func fromPretrained(
+        _ modelRepo: String,
+        cache: HubCache = .default
+    ) async throws -> LlamaTTSModel {
+        guard let repoID = Repo.ID(rawValue: modelRepo) else {
+            throw NSError(
+                domain: "LlamaTTSModel",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Invalid repository ID: \(modelRepo)"]
+            )
+        }
+
+        let modelDir = try await ModelUtils.resolveOrDownloadModel(
+            repoID: repoID,
+            requiredExtension: ".safetensors",
+            cache: cache
+        )
+
+        return try await fromModelDirectory(modelDir)
+    }
+
+    public static func fromModelDirectory(
+        _ modelDir: URL,
+        cache: HubCache = .default
+    ) async throws -> LlamaTTSModel {
+        let configPath = modelDir.appendingPathComponent("config.json")
+        let configData = try Data(contentsOf: configPath)
+        let config = try JSONDecoder().decode(LlamaTTSConfiguration.self, from: configData)
+
+        let perLayerQuantization = config.perLayerQuantization
+
+        let model = LlamaTTSModel(config)
+
+        // Load weights from safetensors
+        let weights = try llamaTTSLoadWeights(from: modelDir)
+        let sanitizedWeights = model.sanitize(weights: weights)
+
+        // Quantize if needed
+        if perLayerQuantization != nil {
+            print("Applying quantization from config...")
+
+            quantize(model: model) { path, module in
+                if weights["\(path).scales"] != nil {
+                    return perLayerQuantization?.quantization(layer: path)?.asTuple
+                } else {
+                    return nil
+                }
+            }
+        }
+
+        try model.update(parameters: ModuleParameters.unflattened(sanitizedWeights), verify: .all)
+        eval(model)
+
+        try await model.post_load_hook(model: model, modelDir: modelDir, cache: cache)
+
+        return model
+    }
+}
+
+// MARK: - Helper Functions
+
+private func llamaTTSLoadWeights(from directory: URL) throws -> [String: MLXArray] {
+    let fileManager = FileManager.default
+    let files = try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+    let safetensorFiles = files.filter { $0.pathExtension == "safetensors" }
+
+    var weights: [String: MLXArray] = [:]
+    for file in safetensorFiles {
+        let fileWeights = try MLX.loadArrays(url: file)
+        weights.merge(fileWeights) { _, new in new }
+    }
+    return weights
+}

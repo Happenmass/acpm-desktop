@@ -15,6 +15,11 @@ public protocol WorkerServerDelegate: Sendable {
         onEvent: @Sendable (LLMStreamEvent) -> Bool
     ) async throws -> HTTPChatResponse
     func transcribeAudio(_ request: HTTPASRRequest) async throws -> ASRTranscriptionResult
+    func startASRStream(model: String?, language: String?, prompt: String?) async throws -> ASRStreamStartResult
+    func feedASRStreamChunk(sessionId: String, pcm16Data: Data) async throws -> ASRStreamChunkResult
+    func resetASRStream(sessionId: String, language: String?, prompt: String?) async throws
+    func finishASRStream(sessionId: String, tailPcm16Data: Data?, closeAfter: Bool) async throws -> ASRStreamFinishResult
+    func closeASRStream(sessionId: String) async
     func synthesizeSpeech(_ request: HTTPTTSRequest) async throws -> TTSSynthesisResult
     func clearCaches() async
     func requestShutdown() async
@@ -44,6 +49,24 @@ public extension WorkerServerDelegate {
         }
         return response
     }
+
+    func startASRStream(model _: String?, language _: String?, prompt _: String?) async throws -> ASRStreamStartResult {
+        throw WorkerHTTPError.engineUnavailable("Streaming ASR is not implemented by this worker")
+    }
+
+    func feedASRStreamChunk(sessionId _: String, pcm16Data _: Data) async throws -> ASRStreamChunkResult {
+        throw WorkerHTTPError.engineUnavailable("Streaming ASR is not implemented by this worker")
+    }
+
+    func resetASRStream(sessionId _: String, language _: String?, prompt _: String?) async throws {
+        throw WorkerHTTPError.engineUnavailable("Streaming ASR is not implemented by this worker")
+    }
+
+    func finishASRStream(sessionId _: String, tailPcm16Data _: Data?, closeAfter _: Bool) async throws -> ASRStreamFinishResult {
+        throw WorkerHTTPError.engineUnavailable("Streaming ASR is not implemented by this worker")
+    }
+
+    func closeASRStream(sessionId _: String) async {}
 }
 
 public struct HTTPChatRequest: Sendable {
@@ -115,6 +138,7 @@ public enum WorkerHTTPError: Error, Sendable {
     case bindFailed(String)
     case invalidRequest(String)
     case engineUnavailable(String)
+    case notFound(String)
 }
 
 private final class ListenerBox: @unchecked Sendable {
@@ -484,6 +508,21 @@ public final class WorkerHTTPServer: @unchecked Sendable {
             case ("POST", "/v1/audio/transcriptions"), ("POST", "/infer/asr"):
                 try await handleASR(req, fd: fd, requestID: requestID)
 
+            case ("POST", "/v1/audio/transcriptions/stream/start"), ("POST", "/infer/asr/stream/start"):
+                try await handleASRStreamStart(req, fd: fd, requestID: requestID)
+
+            case ("POST", "/v1/audio/transcriptions/stream/chunk"), ("POST", "/infer/asr/stream/chunk"):
+                try await handleASRStreamChunk(req, fd: fd, requestID: requestID)
+
+            case ("POST", "/v1/audio/transcriptions/stream/reset"), ("POST", "/infer/asr/stream/reset"):
+                try await handleASRStreamReset(req, fd: fd, requestID: requestID)
+
+            case ("POST", "/v1/audio/transcriptions/stream/finish"), ("POST", "/infer/asr/stream/finish"):
+                try await handleASRStreamFinish(req, fd: fd, requestID: requestID)
+
+            case ("POST", "/v1/audio/transcriptions/stream/close"), ("POST", "/infer/asr/stream/close"):
+                try await handleASRStreamClose(req, fd: fd, requestID: requestID)
+
             case ("POST", "/v1/audio/speech"), ("POST", "/infer/tts"):
                 try await handleTTS(req, fd: fd, requestID: requestID)
 
@@ -535,6 +574,16 @@ public final class WorkerHTTPServer: @unchecked Sendable {
                     code: "INFERENCE_FAILED",
                     stage: "WORKER_START",
                     detail: "BIND_FAILED",
+                    message: msg,
+                    requestID: requestID
+                )
+            case .notFound(let msg):
+                Self.writeAPIError(
+                    fd: fd,
+                    status: 404,
+                    code: "NOT_FOUND",
+                    stage: "INFERENCE",
+                    detail: "STREAM_NOT_FOUND",
                     message: msg,
                     requestID: requestID
                 )
@@ -831,6 +880,126 @@ public final class WorkerHTTPServer: @unchecked Sendable {
             ],
         ]
         Self.writeJSONResponse(fd: fd, status: 200, object: payload, requestID: requestID)
+    }
+
+    private static func parseStreamJSONObject(_ req: ParsedHTTPRequest) throws -> [String: Any] {
+        guard let json = try JSONSerialization.jsonObject(with: req.body) as? [String: Any] else {
+            throw WorkerHTTPError.invalidRequest("Expected JSON object body")
+        }
+        return json
+    }
+
+    private static func extractStreamSessionID(_ json: [String: Any]) throws -> String {
+        guard let sessionId = (json["session_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sessionId.isEmpty
+        else {
+            throw WorkerHTTPError.invalidRequest("Missing 'session_id'")
+        }
+        return sessionId
+    }
+
+    private func handleASRStreamStart(_ req: ParsedHTTPRequest, fd: Int32, requestID: String) async throws {
+        let json = try Self.parseStreamJSONObject(req)
+        let model = json["model"] as? String
+        let language = json["language"] as? String
+        let prompt = json["prompt"] as? String
+        let started = try await delegate.startASRStream(model: model, language: language, prompt: prompt)
+        Self.writeJSONResponse(
+            fd: fd,
+            status: 200,
+            object: [
+                "session_id": started.sessionId,
+                "model": started.model,
+                "sample_rate": started.sampleRate,
+            ],
+            requestID: requestID
+        )
+    }
+
+    private func handleASRStreamChunk(_ req: ParsedHTTPRequest, fd: Int32, requestID: String) async throws {
+        let json = try Self.parseStreamJSONObject(req)
+        let sessionId = try Self.extractStreamSessionID(json)
+        guard let b64 = json["pcm16_base64"] as? String,
+              let pcm16Data = Data(base64Encoded: b64),
+              !pcm16Data.isEmpty,
+              pcm16Data.count.isMultiple(of: 2)
+        else {
+            throw WorkerHTTPError.invalidRequest("Missing or invalid base64 PCM16 'pcm16_base64' chunk")
+        }
+        let res = try await delegate.feedASRStreamChunk(sessionId: sessionId, pcm16Data: pcm16Data)
+        Self.writeJSONResponse(
+            fd: fd,
+            status: 200,
+            object: [
+                "session_id": res.sessionId,
+                "confirmed_text": res.confirmedText,
+                "provisional_text": res.provisionalText,
+                "language": res.language as Any,
+                "decode_ms": res.decodeMs,
+            ],
+            requestID: requestID
+        )
+    }
+
+    private func handleASRStreamReset(_ req: ParsedHTTPRequest, fd: Int32, requestID: String) async throws {
+        let json = try Self.parseStreamJSONObject(req)
+        let sessionId = try Self.extractStreamSessionID(json)
+        let language = json["language"] as? String
+        let prompt = json["prompt"] as? String
+        try await delegate.resetASRStream(sessionId: sessionId, language: language, prompt: prompt)
+        Self.writeJSONResponse(
+            fd: fd,
+            status: 200,
+            object: [
+                "session_id": sessionId,
+                "status": "ok",
+            ],
+            requestID: requestID
+        )
+    }
+
+    private func handleASRStreamFinish(_ req: ParsedHTTPRequest, fd: Int32, requestID: String) async throws {
+        let json = try Self.parseStreamJSONObject(req)
+        let sessionId = try Self.extractStreamSessionID(json)
+        var tailData: Data?
+        if let b64 = json["pcm16_base64"] as? String, !b64.isEmpty {
+            guard let decoded = Data(base64Encoded: b64), decoded.count.isMultiple(of: 2) else {
+                throw WorkerHTTPError.invalidRequest("Invalid base64 PCM16 'pcm16_base64' tail chunk")
+            }
+            tailData = decoded
+        }
+        let closeAfter = (json["close_after"] as? Bool) ?? true
+        let res = try await delegate.finishASRStream(
+            sessionId: sessionId,
+            tailPcm16Data: tailData,
+            closeAfter: closeAfter
+        )
+        Self.writeJSONResponse(
+            fd: fd,
+            status: 200,
+            object: [
+                "session_id": res.sessionId,
+                "text": res.text,
+                "language": res.language as Any,
+                "decode_ms": res.decodeMs,
+            ],
+            requestID: requestID
+        )
+    }
+
+    private func handleASRStreamClose(_ req: ParsedHTTPRequest, fd: Int32, requestID: String) async throws {
+        let json = try Self.parseStreamJSONObject(req)
+        let sessionId = try Self.extractStreamSessionID(json)
+        await delegate.closeASRStream(sessionId: sessionId)
+        Self.writeJSONResponse(
+            fd: fd,
+            status: 200,
+            object: [
+                "session_id": sessionId,
+                "status": "closed",
+            ],
+            requestID: requestID
+        )
     }
 
     private func handleTTS(_ req: ParsedHTTPRequest, fd: Int32, requestID: String) async throws {

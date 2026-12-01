@@ -1,5 +1,5 @@
 {
-  "originHash" : "8476c0e87e3dc3967758029e68e7a79bb54e73875613024f8186cf91d7c0a7de",
+  "originHash" : "51728eea97bb2a39a0aab80e9e54e4a8d50ef355fc95feebaa360c8965360116",
   "pins" : [
     {
       "identity" : "eventsource",
@@ -8,15 +8,6 @@
       "state" : {
         "revision" : "bb4b61273b5a976bb571859c17f903ebc3439df1",
         "version" : "1.6.0"
-      }
-    },
-    {
-      "identity" : "mlx-audio-swift",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/Blaizzy/mlx-audio-swift.git",
-      "state" : {
-        "branch" : "main",
-        "revision" : "c7755e2504181a771941bb6f9f26ea79b3cdfce3"
       }
     },
     {
@@ -123,8 +114,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/facebook/zstd.git",
       "state" : {
-        "revision" : "f8745da6ff1ad1e7bab384bd1f9d742439278e99",
-        "version" : "1.5.7"
+        "revision" : "916e8e70b33317d469a41ee837e47317807815c8",
+        "version" : "1.6.0"
       }
     }
   ],

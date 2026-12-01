@@ -178,6 +178,88 @@ private final class WorkerRuntimeDelegate: WorkerServerDelegate, @unchecked Send
         }
     }
 
+    func startASRStream(model _: String?, language: String?, prompt: String?) async throws -> ASRStreamStartResult {
+        guard let asrEngine else {
+            throw WorkerHTTPError.engineUnavailable("ASR engine is not loaded in this worker")
+        }
+        return try await gpuSlot.withLock {
+            setRunning(true)
+            defer { setRunning(false) }
+            do {
+                return try await asrEngine.startStream(language: language, prompt: prompt)
+            } catch let err as ASREngineError {
+                throw Self.mapASRError(err)
+            }
+        }
+    }
+
+    func feedASRStreamChunk(sessionId: String, pcm16Data: Data) async throws -> ASRStreamChunkResult {
+        guard let asrEngine else {
+            throw WorkerHTTPError.engineUnavailable("ASR engine is not loaded in this worker")
+        }
+        return try await gpuSlot.withLock {
+            setRunning(true)
+            defer { setRunning(false) }
+            do {
+                return try await asrEngine.feedStreamChunk(sessionId: sessionId, pcm16Data: pcm16Data)
+            } catch let err as ASREngineError {
+                throw Self.mapASRError(err)
+            }
+        }
+    }
+
+    func resetASRStream(sessionId: String, language: String?, prompt: String?) async throws {
+        guard let asrEngine else {
+            throw WorkerHTTPError.engineUnavailable("ASR engine is not loaded in this worker")
+        }
+        try await gpuSlot.withLock {
+            setRunning(true)
+            defer { setRunning(false) }
+            do {
+                try await asrEngine.resetStream(sessionId: sessionId, language: language, prompt: prompt)
+            } catch let err as ASREngineError {
+                throw Self.mapASRError(err)
+            }
+        }
+    }
+
+    func finishASRStream(sessionId: String, tailPcm16Data: Data?, closeAfter: Bool) async throws -> ASRStreamFinishResult {
+        guard let asrEngine else {
+            throw WorkerHTTPError.engineUnavailable("ASR engine is not loaded in this worker")
+        }
+        return try await gpuSlot.withLock {
+            setRunning(true)
+            defer { setRunning(false) }
+            do {
+                return try await asrEngine.finishStream(
+                    sessionId: sessionId,
+                    tailPcm16Data: tailPcm16Data,
+                    closeAfter: closeAfter
+                )
+            } catch let err as ASREngineError {
+                throw Self.mapASRError(err)
+            }
+        }
+    }
+
+    func closeASRStream(sessionId: String) async {
+        guard let asrEngine else { return }
+        await gpuSlot.withLock {
+            await asrEngine.closeStream(sessionId: sessionId)
+        }
+    }
+
+    private static func mapASRError(_ err: ASREngineError) -> WorkerHTTPError {
+        switch err {
+        case .streamNotFound(let id):
+            return .notFound("Unknown or expired ASR stream session '\(id)'")
+        case .invalidAudioChunk(let msg):
+            return .invalidRequest(msg)
+        case .unsupportedEngine(let msg):
+            return .engineUnavailable(msg)
+        }
+    }
+
     func synthesizeSpeech(_ request: HTTPTTSRequest) async throws -> TTSSynthesisResult {
         guard let ttsEngine else {
             throw WorkerHTTPError.engineUnavailable("TTS engine is not loaded in this worker")

@@ -18,6 +18,10 @@ pub struct RuntimeDiscovery {
     pub mdns_hostname: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mdns_base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_pubkey_fp: Option<String>,
 }
 
 impl RuntimeDiscovery {
@@ -43,6 +47,8 @@ impl RuntimeDiscovery {
             ],
             mdns_hostname: None,
             mdns_base_url: None,
+            hub_instance_id: None,
+            server_pubkey_fp: None,
         }
     }
 
@@ -54,6 +60,12 @@ impl RuntimeDiscovery {
                 self.mdns_hostname = Some(trimmed);
             }
         }
+        self
+    }
+
+    pub fn with_hub_identity(mut self, hub_instance_id: String, server_pubkey_fp: String) -> Self {
+        self.hub_instance_id = Some(hub_instance_id);
+        self.server_pubkey_fp = Some(server_pubkey_fp);
         self
     }
 }

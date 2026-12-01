@@ -41,6 +41,8 @@ pub struct RuntimePaths {
     pub native_ipc_path: PathBuf,
     pub config_json: PathBuf,
     pub diagnostics_db: PathBuf,
+    pub hub_identity_json: PathBuf,
+    pub sync_db: PathBuf,
     pub models_dir: PathBuf,
     pub voices_dir: PathBuf,
 }
@@ -58,6 +60,8 @@ impl RuntimePaths {
             native_ipc_path: ipc_path,
             config_json: base.join("config.json"),
             diagnostics_db: base.join("diagnostics.db"),
+            hub_identity_json: base.join("hub_identity.json"),
+            sync_db: base.join("sync.db"),
             models_dir: base.join("models"),
             voices_dir: base.join("voices"),
             data_dir: base,
