@@ -1,6 +1,6 @@
 # AcpmRuntime 第三方软件接入文档
 
-`AcpmRuntime` 是面向 Apple Silicon macOS 的本地多模态 AI 推理后端（LLM / ASR / TTS / CPU VAD），统一由守护进程 `acpmd` 调度并向本机软件与局域网设备提供标准化 HTTP / SSE / OpenAI 兼容接口。
+`AcpmRuntime` 是面向 Apple Silicon macOS 的本地多模态 AI 推理后端（LLM / ASR / TTS / CPU VAD / 视频分镜检测），统一由守护进程 `acpmd` 调度并向本机软件与局域网设备提供标准化 HTTP / SSE / OpenAI 兼容接口。
 
 ---
 
@@ -22,7 +22,7 @@
   "native_ipc_path": "/Users/<user>/Library/Application Support/acpm-desktop/acpmd.sock",
   "token": "5c2d9a...",
   "platform": "darwin-arm64",
-  "capabilities": ["llm", "asr", "tts", "vad"],
+  "capabilities": ["llm", "asr", "tts", "vad", "shot"],
   "mdns_hostname": "acpm.local",
   "mdns_base_url": "http://acpm.local:18790"
 }
@@ -66,6 +66,7 @@
 | `qwen3-tts-0.6b` | `tts` | 轻量零样本音色克隆语音合成 | MLX Community |
 | `qwen3-tts-1.7b` | `tts` | 高质量音色克隆、指令可控合成（`instruct` / `VoiceDesign`） | MLX Community |
 | `speech-vad-pyannote` | `vad` | Pyannote Segmentation 3.0 CPU 语音活动检测（**随应用内置，开箱即用**） | `sherpa-onnx`（内置） |
+| `video-shot-transnetv2` | `shot` | TransNetV2 CPU ONNX 视频分镜切点、渐变与黑场安全帧检测 | [elya5/transnetv2](https://huggingface.co/elya5/transnetv2) |
 
 > 注：`acpmd` 会自动扫描标准 HuggingFace Hub 缓存（`~/.cache/huggingface/hub/models--...`）；实际已安装/就绪状态请以 `GET /v1/models` 返回的 `installed` 字段为准。
 
@@ -257,7 +258,30 @@ curl -sS -X POST "$ACPM_URL/v1/audio/speech" \
 
 ---
 
-### 3.6 系统监控、热配置与诊断
+### 3.6 视频分镜切点检测：`POST /v1/video/shots`
+
+由 `video-shot-transnetv2` 在 CPU ONNX Runtime 执行（并可选结合 `ffmpeg` `blackdetect`），支持同机 JSON 传路径或跨设备 `multipart/form-data` 上传视频文件，返回帧级分镜列表、`safe_start_frame`/`safe_end_frame`、渐变标记 `gradual` 与过渡段标记 `transition`。
+
+- **同机传路径（JSON）**：
+```bash
+curl -sS -X POST "$ACPM_URL/v1/video/shots" \
+  -H "Authorization: Bearer $ACPM_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"video-shot-transnetv2","file_path":"/tmp/episode.mp4","threshold":0.5,"min_shot_frames":6,"detect_black":true}'
+```
+
+- **跨设备上传视频（`multipart/form-data`）**：
+```bash
+curl -sS -X POST "$ACPM_URL/v1/video/shots" \
+  -H "Authorization: Bearer $ACPM_TOKEN" \
+  -F "model=video-shot-transnetv2" \
+  -F "threshold=0.5" \
+  -F "file=@/path/to/episode.mp4"
+```
+
+---
+
+### 3.7 系统监控、热配置与诊断
 
 | 接口 | 说明 |
 | --- | --- |

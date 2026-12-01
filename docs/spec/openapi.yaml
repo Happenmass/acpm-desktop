@@ -273,6 +273,61 @@ components:
         duration_ms: { type: integer }
         x_acpm_timing:
           $ref: '#/components/schemas/TimingMetrics'
+    ShotDetectionRequest:
+      type: object
+      required: [file_path]
+      properties:
+        model: { type: string, default: video-shot-transnetv2 }
+        file_path: { type: string }
+        threshold: { type: [number, "null"] }
+        min_shot_frames: { type: [integer, "null"] }
+        detect_black: { type: boolean, default: true }
+        include_predictions: { type: boolean, default: false }
+    ShotSegment:
+      type: object
+      required: [shot_id, start_frame, end_frame, safe_start_frame, safe_end_frame, start_ms, end_ms, duration_ms, cut_conf, cut_source, gradual, transition]
+      properties:
+        shot_id: { type: integer }
+        start_frame: { type: integer }
+        end_frame: { type: integer }
+        safe_start_frame: { type: integer }
+        safe_end_frame: { type: integer }
+        start_ms: { type: integer }
+        end_ms: { type: integer }
+        duration_ms: { type: integer }
+        cut_conf: { type: number }
+        cut_source: { type: string }
+        gradual: { type: boolean }
+        transition: { type: boolean }
+    ShotDetectionResponse:
+      type: object
+      required: [fps, frame_count, duration_ms, threshold, usable_shot_count, shots]
+      properties:
+        fps: { type: number }
+        frame_count: { type: integer }
+        duration_ms: { type: integer }
+        threshold: { type: number }
+        usable_shot_count: { type: integer }
+        shots:
+          type: array
+          items:
+            $ref: '#/components/schemas/ShotSegment'
+        black_segments:
+          type: array
+          items:
+            type: array
+            items: { type: integer }
+        review_weak_peaks:
+          type: array
+          items: { type: integer }
+        single_frame_predictions:
+          type: [array, "null"]
+          items: { type: number }
+        all_frame_predictions:
+          type: [array, "null"]
+          items: { type: number }
+        x_acpm_timing:
+          $ref: '#/components/schemas/TimingMetrics'
     DiarizationResponse:
       type: object
       required: [turns, speaker_count]
@@ -305,7 +360,7 @@ components:
         id: { type: string }
         capability:
           type: string
-          enum: [llm, asr, tts, vad, diarization]
+          enum: [llm, asr, tts, vad, shot, diarization]
         display_name: { type: string }
         selected_variant: { type: [string, "null"] }
         installed: { type: boolean }
@@ -511,6 +566,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VadResponse'
+  /v1/video/shots:
+    post:
+      summary: Video shot boundary detection (TransNetV2 + blackdetect)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShotDetectionRequest'
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                model: { type: string, default: video-shot-transnetv2 }
+                threshold: { type: number }
+                min_shot_frames: { type: integer }
+                detect_black: { type: boolean }
+                include_predictions: { type: boolean }
+      responses:
+        "200":
+          description: Detected video shots and boundaries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ShotDetectionResponse'
   /v1/audio/diarization:
     post:
       summary: Speaker diarization (Pyannote + ERes2NetV2)

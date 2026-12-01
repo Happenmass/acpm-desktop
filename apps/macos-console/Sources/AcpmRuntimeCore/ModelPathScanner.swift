@@ -67,6 +67,12 @@ public enum ModelPathScanner {
             return fm.fileExists(atPath: seg) || fm.fileExists(atPath: mod)
         }
 
+        if capability == "shot" {
+            let tn = directory.appendingPathComponent("transnetv2.onnx").path
+            let mod = directory.appendingPathComponent("model.onnx").path
+            return fm.fileExists(atPath: tn) || fm.fileExists(atPath: mod)
+        }
+
         let configPath = directory.appendingPathComponent("config.json").path
         guard fm.fileExists(atPath: configPath),
               let entries = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -257,6 +263,50 @@ public enum ModelPathScanner {
                     detectedQuant: "onnx",
                     sourceLabel: "本地 Codex 缓存"
                 ))
+            }
+        }
+
+        // 7. video-shot-transnetv2
+        if let resURL = bundleResourcesURL {
+            let bundledShot = resURL.appendingPathComponent("models/video-shot-transnetv2")
+            if isValidModelDirectory(bundledShot, capability: "shot") {
+                found.append(DetectedLocalModel(
+                    modelId: "video-shot-transnetv2",
+                    displayName: "TransNetV2 分镜切点检测",
+                    capability: "shot",
+                    path: bundledShot.path,
+                    detectedQuant: "fp32",
+                    sourceLabel: "随应用内置"
+                ))
+            }
+        }
+        if !found.contains(where: { $0.modelId == "video-shot-transnetv2" }) {
+            if let dir = findHuggingFaceSnapshot(
+                hubRoot: hfHubRoot,
+                folderKeywords: ["transnetv2"],
+                capability: "shot",
+                requireMlxHint: false
+            ) {
+                found.append(DetectedLocalModel(
+                    modelId: "video-shot-transnetv2",
+                    displayName: "TransNetV2 分镜切点检测",
+                    capability: "shot",
+                    path: dir.path,
+                    detectedQuant: "fp32",
+                    sourceLabel: "HuggingFace 标准缓存"
+                ))
+            } else {
+                let cachedShot = homeDirectory.appendingPathComponent(".cache/codex/models/transnetv2")
+                if isValidModelDirectory(cachedShot, capability: "shot") {
+                    found.append(DetectedLocalModel(
+                        modelId: "video-shot-transnetv2",
+                        displayName: "TransNetV2 分镜切点检测",
+                        capability: "shot",
+                        path: cachedShot.path,
+                        detectedQuant: "fp32",
+                        sourceLabel: "本地 Codex 缓存"
+                    ))
+                }
             }
         }
 

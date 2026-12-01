@@ -11,11 +11,12 @@ use acpm_protocol::{
     AsrStreamStartResponse, AsrStreamStatusResponse, BudgetTier, Capability, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
     ComputeSlot, DiagnosticFailure, ErrorCode, FailureStage, MemoryPressure,
     ModelConfigOverrideSummary, ModelDownloadState, ModelStatusInfo, ModelVariant, PinPolicy,
-    Priority, ResourceBudget, ResourceVector, SpeechBatchState, SpeechFileResponse, SpeechRequest,
-    SystemConfigResponse, SystemStatusResponse, TimingMetrics, TranscriptSegment,
-    TranscriptionRequest, TranscriptionResponse, UpdateModelConfigRequest, UpdateSystemConfigRequest,
-    UsageStats, VadRequest, VadResponse, VadSegment, WorkerCommand, WorkerFrame, WorkerMode,
-    WorkerState, FRAME_PREFIX,
+    Priority, ResourceBudget, ResourceVector, ShotDetectionRequest, ShotDetectionResponse,
+    SpeechBatchState, SpeechFileResponse, SpeechRequest, SystemConfigResponse,
+    SystemStatusResponse, TimingMetrics, TranscriptSegment, TranscriptionRequest,
+    TranscriptionResponse, UpdateModelConfigRequest, UpdateSystemConfigRequest, UsageStats,
+    VadRequest, VadResponse, VadSegment, WorkerCommand, WorkerFrame, WorkerMode, WorkerState,
+    FRAME_PREFIX,
 };
 use acpm_registry::{compute_default_budget, ModelRegistry};
 use acpm_scheduler::{
@@ -550,6 +551,12 @@ impl SupervisorInner {
                 "SPEECH_WORKER_BINARY_NOT_FOUND",
                 "Could not locate acpm-worker-speech executable.",
             ),
+            Capability::Shot => (
+                WorkerMode::Shot,
+                &self.worker_speech_bin,
+                "SPEECH_WORKER_BINARY_NOT_FOUND",
+                "Could not locate acpm-worker-speech executable.",
+            ),
             Capability::Diarization => {
                 return Err(self.record_failure(
                     ctx,
@@ -607,6 +614,7 @@ impl SupervisorInner {
             WorkerMode::Asr => "asr",
             WorkerMode::Tts => "tts",
             WorkerMode::Speech => "speech",
+            WorkerMode::Shot => "shot",
         };
 
         let mut cmd = Command::new(worker_bin);
@@ -629,7 +637,7 @@ impl SupervisorInner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        if mode == WorkerMode::Speech {
+        if matches!(mode, WorkerMode::Speech | WorkerMode::Shot) {
             if let Some(lib_dir) = resolve_sherpa_lib_dir() {
                 cmd.env("ACPM_SHERPA_LIB_DIR", lib_dir);
             }
@@ -2391,6 +2399,148 @@ impl RuntimeSupervisor {
                 ErrorCode::InferenceFailed,
                 "INVALID_VAD_JSON",
                 &format!("Failed parsing worker VAD response: {e}"),
+                None,
+                started.elapsed().as_millis() as i64,
+                Some(lease.pid()),
+            )
+        })?;
+
+        let decode_ms = parsed
+            .x_acpm_timing
+            .as_ref()
+            .map(|t| t.decode_ms)
+            .unwrap_or(0.0);
+        parsed.x_acpm_timing = Some(TimingMetrics {
+            queue_ms,
+            model_load_ms: Some(lease.model_load_ms),
+            prefill_ms: None,
+            decode_ms,
+            kv_cache_hit: None,
+            voice_cache_hit: None,
+        });
+        Ok(parsed)
+    }
+
+    pub async fn detect_shots(
+        &self,
+        req: ShotDetectionRequest,
+        ctx: RequestContext,
+    ) -> Result<ShotDetectionResponse, ApiError> {
+        self.inner.record_caller(&ctx.caller);
+        let started = Instant::now();
+        let file_path = req.file_path.trim();
+        if file_path.is_empty() || !Path::new(file_path).is_file() {
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&req.model),
+                "shots",
+                FailureStage::AudioValidation,
+                ErrorCode::AudioValidationFailed,
+                "VIDEO_FILE_NOT_FOUND",
+                &format!("Video file '{file_path}' does not exist or is unreadable."),
+                None,
+                0,
+                None,
+            ));
+        }
+
+        let resolved = self.resolve_model(&req.model, None, &ctx, "shots")?;
+        if resolved.entry.capability != Capability::Shot {
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&req.model),
+                "shots",
+                FailureStage::HttpAdmission,
+                ErrorCode::InvalidRequest,
+                "CAPABILITY_MISMATCH",
+                &format!("Model '{}' is not a shot detection model.", req.model),
+                None,
+                0,
+                None,
+            ));
+        }
+
+        let (_slot, queue_ms) = self
+            .acquire_compute_slot(resolved.variant.compute_slot, &resolved.entry.id, &ctx, "shots")
+            .await?;
+        let lease = self
+            .acquire_worker_lease(&resolved, &ctx, "shots", true)
+            .await?;
+
+        let worker_body = serde_json::json!({
+            "model": resolved.entry.id,
+            "file_path": req.file_path,
+            "threshold": req.threshold,
+            "min_shot_frames": req.min_shot_frames,
+            "detect_black": req.detect_black,
+            "include_predictions": req.include_predictions,
+        });
+        let bytes = serde_json::to_vec(&worker_body).unwrap();
+
+        let resp = match post_json(
+            lease.endpoint(),
+            "/infer/shots",
+            lease.token(),
+            &ctx.request_id,
+            &bytes,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let pid = lease.pid();
+                drop(lease);
+                self.discard_failed_worker(&resolved.entry.id).await;
+                return Err(self.inner.record_failure(
+                    &ctx,
+                    Some(&resolved.entry.id),
+                    "shots",
+                    FailureStage::WorkerIo,
+                    ErrorCode::WorkerCrashed,
+                    "WORKER_IPC_FAILED",
+                    &err,
+                    None,
+                    started.elapsed().as_millis() as i64,
+                    Some(pid),
+                ));
+            }
+        };
+
+        if !(200..300).contains(&resp.status) {
+            let pid = lease.pid();
+            let err_msg = String::from_utf8_lossy(&resp.body).to_string();
+            let fatal = resp.status >= 500;
+            drop(lease);
+            if fatal {
+                self.discard_failed_worker(&resolved.entry.id).await;
+            }
+            return Err(self.inner.record_failure(
+                &ctx,
+                Some(&resolved.entry.id),
+                "shots",
+                FailureStage::Inference,
+                if fatal {
+                    ErrorCode::InferenceFailed
+                } else {
+                    ErrorCode::AudioValidationFailed
+                },
+                "WORKER_SHOT_FAILED",
+                &err_msg,
+                None,
+                started.elapsed().as_millis() as i64,
+                Some(pid),
+            ));
+        }
+
+        let mut parsed: ShotDetectionResponse = serde_json::from_slice(&resp.body).map_err(|e| {
+            self.inner.record_failure(
+                &ctx,
+                Some(&resolved.entry.id),
+                "shots",
+                FailureStage::ResultValidation,
+                ErrorCode::InferenceFailed,
+                "INVALID_SHOT_JSON",
+                &format!("Failed parsing worker shot detection response: {e}"),
                 None,
                 started.elapsed().as_millis() as i64,
                 Some(lease.pid()),

@@ -276,6 +276,61 @@ pub struct VadResponse {
     pub x_acpm_timing: Option<TimingMetrics>,
 }
 
+fn default_shot_model() -> String {
+    "video-shot-transnetv2".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShotDetectionRequest {
+    #[serde(default = "default_shot_model")]
+    pub model: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub threshold: Option<f32>,
+    #[serde(default)]
+    pub min_shot_frames: Option<usize>,
+    #[serde(default = "default_true")]
+    pub detect_black: bool,
+    #[serde(default)]
+    pub include_predictions: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShotSegment {
+    pub shot_id: usize,
+    pub start_frame: usize,
+    pub end_frame: usize,
+    pub safe_start_frame: usize,
+    pub safe_end_frame: usize,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub duration_ms: i64,
+    pub cut_conf: f32,
+    pub cut_source: String,
+    pub gradual: bool,
+    pub transition: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShotDetectionResponse {
+    pub fps: f64,
+    pub frame_count: usize,
+    pub duration_ms: i64,
+    pub threshold: f32,
+    pub usable_shot_count: usize,
+    pub shots: Vec<ShotSegment>,
+    #[serde(default)]
+    pub black_segments: Vec<[usize; 2]>,
+    #[serde(default)]
+    pub review_weak_peaks: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_frame_predictions: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_frame_predictions: Option<Vec<f32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_acpm_timing: Option<TimingMetrics>,
+}
+
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,5 +598,47 @@ mod tests {
         let finish_round: AsrStreamFinishResponse =
             serde_json::from_slice(&serde_json::to_vec(&finish_resp).unwrap()).unwrap();
         assert_eq!(finish_round, finish_resp);
+    }
+
+    #[test]
+    fn shot_detection_dtos_roundtrip_and_defaults() {
+        let req: ShotDetectionRequest =
+            serde_json::from_str(r#"{"file_path":"/tmp/sample.mp4"}"#).expect("default shot req");
+        assert_eq!(req.model, "video-shot-transnetv2");
+        assert_eq!(req.file_path, "/tmp/sample.mp4");
+        assert_eq!(req.threshold, None);
+        assert_eq!(req.min_shot_frames, None);
+        assert!(req.detect_black);
+        assert!(!req.include_predictions);
+
+        let resp = ShotDetectionResponse {
+            fps: 25.0,
+            frame_count: 100,
+            duration_ms: 4000,
+            threshold: 0.5,
+            usable_shot_count: 2,
+            shots: vec![ShotSegment {
+                shot_id: 1,
+                start_frame: 0,
+                end_frame: 49,
+                safe_start_frame: 0,
+                safe_end_frame: 49,
+                start_ms: 0,
+                end_ms: 2000,
+                duration_ms: 2000,
+                cut_conf: 1.0,
+                cut_source: "start".to_string(),
+                gradual: false,
+                transition: false,
+            }],
+            black_segments: vec![],
+            review_weak_peaks: vec![22],
+            single_frame_predictions: None,
+            all_frame_predictions: None,
+            x_acpm_timing: None,
+        };
+        let encoded = serde_json::to_vec(&resp).unwrap();
+        let decoded: ShotDetectionResponse = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, resp);
     }
 }

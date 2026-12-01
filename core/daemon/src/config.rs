@@ -174,6 +174,10 @@ pub fn is_local_model_dir_ready_for(capability: Capability, dir: &Path) -> bool 
             dir.is_dir()
                 && (dir.join("segmentation.onnx").is_file() || dir.join("model.onnx").is_file())
         }
+        Capability::Shot => {
+            dir.is_dir()
+                && (dir.join("transnetv2.onnx").is_file() || dir.join("model.onnx").is_file())
+        }
         Capability::Diarization => false,
         Capability::Llm | Capability::Asr | Capability::Tts => is_local_model_dir_ready(dir),
     }
@@ -428,6 +432,10 @@ fn check_variant_without_override(
     let ready = match entry.capability {
         Capability::Diarization => false,
         Capability::Vad => is_local_model_dir_ready_for(Capability::Vad, &dir),
+        Capability::Shot => {
+            registry.is_variant_installed(models_dir, &entry.id, variant)
+                || is_local_model_dir_ready_for(Capability::Shot, &dir)
+        }
         Capability::Llm | Capability::Asr | Capability::Tts => {
             registry.is_variant_installed(models_dir, &entry.id, variant)
                 || is_local_model_dir_ready_for(entry.capability, &dir)
@@ -724,6 +732,41 @@ mod tests {
         assert!(installed);
         assert_eq!(resolved.variant.variant_id, "darwin-arm64-mlx-8bit");
         assert_eq!(resolved.model_dir, snap_dir);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discovers_transnetv2_shot_model_from_hf_hub_snapshot() {
+        let root = std::env::temp_dir().join(format!("acpm-hf-shot-test-{}", Uuid::new_v4()));
+        let models_dir = root.join("managed_models");
+        let hf_hub = root.join("hf_hub");
+        let repo_cache = hf_hub.join("models--elya5--transnetv2");
+        let snap_rev = "e1cfcb717af91e41ffb84b5fd851505682c576ee";
+        let snap_dir = repo_cache.join("snapshots").join(snap_rev);
+        std::fs::create_dir_all(repo_cache.join("refs")).unwrap();
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        std::fs::write(repo_cache.join("refs/main"), snap_rev).unwrap();
+        std::fs::write(snap_dir.join("transnetv2.onnx"), b"onnx-stub").unwrap();
+
+        let registry = ModelRegistry::embedded_default().unwrap();
+        let (resolved, installed) = inspect_model_installation_with_hf_hub(
+            &registry,
+            "darwin-arm64",
+            &models_dir,
+            &BTreeMap::new(),
+            "video-shot-transnetv2",
+            None,
+            None,
+            Some(&hf_hub),
+        )
+        .unwrap();
+
+        assert!(installed);
+        assert_eq!(resolved.entry.capability, Capability::Shot);
+        assert_eq!(resolved.variant.variant_id, "any-cpu-onnx");
+        assert_eq!(resolved.model_dir, snap_dir);
+        assert!(is_local_model_dir_ready_for(Capability::Shot, &snap_dir));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -424,6 +424,99 @@ public struct VadResponse: Codable, Sendable, Equatable {
     }
 }
 
+public struct ShotDetectionRequest: Codable, Sendable, Equatable {
+    public let model: String
+    public let filePath: String
+    public let threshold: Float?
+    public let minShotFrames: Int?
+    public let detectBlack: Bool
+    public let includePredictions: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case filePath = "file_path"
+        case threshold
+        case minShotFrames = "min_shot_frames"
+        case detectBlack = "detect_black"
+        case includePredictions = "include_predictions"
+    }
+
+    public init(
+        model: String = "video-shot-transnetv2",
+        filePath: String,
+        threshold: Float? = nil,
+        minShotFrames: Int? = nil,
+        detectBlack: Bool = true,
+        includePredictions: Bool = false
+    ) {
+        self.model = model
+        self.filePath = filePath
+        self.threshold = threshold
+        self.minShotFrames = minShotFrames
+        self.detectBlack = detectBlack
+        self.includePredictions = includePredictions
+    }
+}
+
+public struct ShotSegment: Codable, Sendable, Equatable, Identifiable {
+    public var id: Int { shotId }
+    public let shotId: Int
+    public let startFrame: Int
+    public let endFrame: Int
+    public let safeStartFrame: Int
+    public let safeEndFrame: Int
+    public let startMs: Int64
+    public let endMs: Int64
+    public let durationMs: Int64
+    public let cutConf: Float
+    public let cutSource: String
+    public let gradual: Bool
+    public let transition: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case shotId = "shot_id"
+        case startFrame = "start_frame"
+        case endFrame = "end_frame"
+        case safeStartFrame = "safe_start_frame"
+        case safeEndFrame = "safe_end_frame"
+        case startMs = "start_ms"
+        case endMs = "end_ms"
+        case durationMs = "duration_ms"
+        case cutConf = "cut_conf"
+        case cutSource = "cut_source"
+        case gradual
+        case transition
+    }
+}
+
+public struct ShotDetectionResponse: Codable, Sendable, Equatable {
+    public let fps: Double
+    public let frameCount: Int
+    public let durationMs: Int64
+    public let threshold: Float
+    public let usableShotCount: Int
+    public let shots: [ShotSegment]
+    public let blackSegments: [[Int]]
+    public let reviewWeakPeaks: [Int]
+    public let singleFramePredictions: [Float]?
+    public let allFramePredictions: [Float]?
+    public let xAcpmTiming: TimingMetrics?
+
+    enum CodingKeys: String, CodingKey {
+        case fps
+        case frameCount = "frame_count"
+        case durationMs = "duration_ms"
+        case threshold
+        case usableShotCount = "usable_shot_count"
+        case shots
+        case blackSegments = "black_segments"
+        case reviewWeakPeaks = "review_weak_peaks"
+        case singleFramePredictions = "single_frame_predictions"
+        case allFramePredictions = "all_frame_predictions"
+        case xAcpmTiming = "x_acpm_timing"
+    }
+}
+
 public enum SpeechBatchStatus: String, Codable, Sendable {
     case queued
     case running

@@ -58,6 +58,7 @@ enum AcpmTheme {
         case "asr": return .teal
         case "tts": return .purple
         case "vad": return .cyan
+        case "shot": return .orange
         default: return .secondary
         }
     }
@@ -68,6 +69,7 @@ enum AcpmTheme {
         case "asr": return "waveform"
         case "tts": return "speaker.wave.2"
         case "vad": return "waveform.badge.mic"
+        case "shot": return "film.stack"
         default: return "cpu"
         }
     }
@@ -78,6 +80,7 @@ enum AcpmTheme {
         case "asr": return "ASR"
         case "tts": return "TTS"
         case "vad": return "VAD"
+        case "shot": return "SHOT"
         default: return capability.uppercased()
         }
     }

@@ -423,6 +423,27 @@ class AcpmClient:
             payload["min_silence_ms"] = min_silence_ms
         return self._request_json("POST", "/v1/audio/vad", payload=payload, priority=priority)
 
+    def detect_shots(
+        self,
+        file_path: str,
+        *,
+        model: str = "video-shot-transnetv2",
+        threshold: float = 0.5,
+        min_shot_frames: int = 6,
+        detect_black: bool = True,
+        include_predictions: bool = False,
+        priority: str = "batch",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "file_path": file_path,
+            "threshold": threshold,
+            "min_shot_frames": min_shot_frames,
+            "detect_black": detect_black,
+            "include_predictions": include_predictions,
+        }
+        return self._request_json("POST", "/v1/video/shots", payload=payload, priority=priority)
+
     def diarize(
         self,
         file_path: str,

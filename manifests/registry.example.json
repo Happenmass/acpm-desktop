@@ -526,6 +526,44 @@
           ]
         }
       ]
+    },
+    {
+      "id": "video-shot-transnetv2",
+      "capability": "shot",
+      "display_name": "TransNetV2 分镜切点检测",
+      "description": "跨平台 CPU ONNX 视频分镜切点与过渡检测模型（TransNetV2 + ffmpeg blackdetect），用于自动切分镜头、标记叠化/闪黑与安全帧范围。",
+      "features": {
+        "supports_cot": false,
+        "supports_prompt_cache": false,
+        "supports_voice_clone": false
+      },
+      "lifecycle": {
+        "default_priority": "batch",
+        "idle_timeout_sec": 300,
+        "pin_policy": "ephemeral",
+        "kv_cache_slots": 0,
+        "voice_cache_slots": 0
+      },
+      "variants": [
+        {
+          "variant_id": "any-cpu-onnx",
+          "platform": "any",
+          "accelerator": "cpu",
+          "quant": "fp32",
+          "engine": "onnxruntime",
+          "compute_slot": { "type": "cpu" },
+          "footprint": { "unified_mb": 260, "system_ram_mb": 260 },
+          "disk_mb": 30,
+          "files": [
+            {
+              "path": "transnetv2.onnx",
+              "size": 31250929,
+              "sha256": "c4d54a682bace32f25136ef83ca2c9d403e8f8193775efeb995172a0d95a8e0c",
+              "url": "https://huggingface.co/elya5/transnetv2/resolve/main/transnetv2.onnx"
+            }
+          ]
+        }
+      ]
     }
   ]
 }

@@ -20,8 +20,8 @@ use acpm_protocol::{
     ApiError, ApiErrorEnvelope, AsrStreamChunkRequest, AsrStreamCloseRequest,
     AsrStreamFinishRequest, AsrStreamResetRequest, AsrStreamStartRequest, BudgetTier, ChatCompletionRequest,
     CreateSpeechBatchRequest, CreateVoiceRequest, DiagnosticFailure, ErrorCode, FailureStage,
-    ModelDownloadState, ModelStatusInfo, Priority, SpeechBatchState, SpeechRequest,
-    StartDownloadRequest, TranscriptionRequest, UpdateModelConfigRequest,
+    ModelDownloadState, ModelStatusInfo, Priority, ShotDetectionRequest, SpeechBatchState,
+    SpeechRequest, StartDownloadRequest, TranscriptionRequest, UpdateModelConfigRequest,
     UpdateSystemConfigRequest, VadRequest, VoiceProfile,
 };
 use acpm_registry::ModelRegistry;
@@ -859,6 +859,102 @@ async fn audio_vad_handler(
     }
 }
 
+async fn video_shots_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ctx = extract_request_context(&headers);
+    let content_type_raw = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let is_multipart = content_type_raw
+        .to_ascii_lowercase()
+        .contains("multipart/form-data");
+
+    let mut _temp_guard: Option<TempFileGuard> = None;
+    let req: ShotDetectionRequest = if is_multipart {
+        let fields = match parse_multipart_or_err(&headers, &body, &ctx.request_id) {
+            Ok(f) => f,
+            Err(resp) => return resp,
+        };
+        let mut model: Option<String> = None;
+        let mut threshold: Option<f32> = None;
+        let mut min_shot_frames: Option<usize> = None;
+        let mut detect_black = true;
+        let mut include_predictions = false;
+        let mut temp_path: Option<PathBuf> = None;
+        for field in fields {
+            match field.name.as_str() {
+                "model" => {
+                    let s = String::from_utf8_lossy(&field.data).trim().to_string();
+                    if !s.is_empty() {
+                        model = Some(s);
+                    }
+                }
+                "threshold" => {
+                    threshold = String::from_utf8_lossy(&field.data).trim().parse().ok();
+                }
+                "min_shot_frames" => {
+                    min_shot_frames = String::from_utf8_lossy(&field.data).trim().parse().ok();
+                }
+                "detect_black" => {
+                    detect_black = String::from_utf8_lossy(&field.data).trim() != "false";
+                }
+                "include_predictions" => {
+                    include_predictions = String::from_utf8_lossy(&field.data).trim() == "true";
+                }
+                "file" => {
+                    let path = match save_temp_audio(&field, &ctx.request_id) {
+                        Ok(p) => p,
+                        Err(resp) => return resp,
+                    };
+                    temp_path = Some(path);
+                }
+                _ => {}
+            }
+        }
+        let Some(video_file) = temp_path else {
+            return api_error_response(
+                ErrorCode::AudioValidationFailed,
+                FailureStage::AudioValidation,
+                "MISSING_UPLOAD_FILE",
+                "Multipart shot detection request did not contain a 'file' part.",
+                ctx.request_id,
+            );
+        };
+        let file_path = video_file.display().to_string();
+        _temp_guard = Some(TempFileGuard { path: video_file });
+        ShotDetectionRequest {
+            model: model.unwrap_or_else(|| "video-shot-transnetv2".to_string()),
+            file_path,
+            threshold,
+            min_shot_frames,
+            detect_black,
+            include_predictions,
+        }
+    } else {
+        match serde_json::from_slice::<ShotDetectionRequest>(&body) {
+            Ok(r) => r,
+            Err(err) => {
+                return api_error_response(
+                    ErrorCode::InvalidRequest,
+                    FailureStage::HttpAdmission,
+                    "INVALID_SHOT_JSON",
+                    format!("Failed parsing shot detection JSON: {err}"),
+                    ctx.request_id,
+                );
+            }
+        }
+    };
+
+    match state.supervisor.detect_shots(req, ctx).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => api_error_into_response(err),
+    }
+}
+
 async fn diarization_deferred_handler(headers: HeaderMap) -> Response {
     let request_id = extract_request_id(&headers);
     api_error_response(
@@ -1416,6 +1512,7 @@ pub(crate) fn build_app(state: AppState) -> Router {
         )
         .route("/v1/audio/speech", post(audio_speech_handler))
         .route("/v1/audio/vad", post(audio_vad_handler))
+        .route("/v1/video/shots", post(video_shots_handler))
         .route("/v1/audio/diarization", post(diarization_deferred_handler))
         .route(
             "/v1/audio/voices",

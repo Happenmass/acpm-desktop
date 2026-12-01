@@ -2,7 +2,7 @@
 
 `acpm-desktop` 是面向桌面端的本地 AI 模型统一管理与推理调度后端（`acpm` Android AI SDK 的桌面端姊妹项目），首发针对 **macOS 15+ Apple Silicon（MLX）**，并在核心调度与协议层原生预留 **Windows x64 + CUDA** 跨平台扩展。
 
-它将本地 **Yanmo CoT 后纠错 LLM（4B / 9B）**、**Qwen3-ASR（0.6B / 1.7B）**、**Qwen3-TTS（支持参考音频音色克隆）** 以及内置 **Pyannote 3.0 CPU VAD（`sherpa-onnx`）** 统一纳管在进程隔离的运行时之后，向「言墨输入法」、视频制作工作流及任意跨设备客户端（通过固定域名 `http://acpm.local:18790`）提供标准、高并发抢占安全、可观测的本地接口。
+它将本地 **Yanmo CoT 后纠错 LLM（4B / 9B）**、**Qwen3-ASR（0.6B / 1.7B）**、**Qwen3-TTS（支持参考音频音色克隆）**、**TransNetV2 视频分镜切点检测** 以及内置 **Pyannote 3.0 CPU VAD（`sherpa-onnx`）** 统一纳管在进程隔离的运行时之后，向「言墨输入法」、视频制作工作流及任意跨设备客户端（通过固定域名 `http://acpm.local:18790`）提供标准、高并发抢占安全、可观测的本地接口。
 
 ## HuggingFace 公开模型权重（标准 Hub 自动发现与在线下载）
 
@@ -48,6 +48,7 @@
 | `qwen3-asr-0.6b` / `1.7b` | `asr` | `mlx-swift` (`MLXAudioSTT`) | `cuda-qwen-asr` | `file_path` 零拷贝、`vad_filter` 长音频分窗 | MLX Community |
 | `qwen3-tts-0.6b` / `1.7b` | `tts` | `mlx-swift` (`MLXAudioTTS`) | `cuda-qwen-tts` | 参考音频音色克隆、音色库持久化、可抢占批量合成 | MLX Community |
 | `speech-vad-pyannote` | `vad` | `sherpa-onnx` (CPU) | `sherpa-onnx` (CPU) | Pyannote 3.0 ONNX（随 `AcpmRuntime.app` 内置开箱即用） | `sherpa-onnx` |
+| `video-shot-transnetv2` | `shot` | `onnxruntime` (CPU) | `onnxruntime` (CPU) | TransNetV2 分镜切点、渐变与黑场安全帧检测（~31 MB） | [elya5/transnetv2](https://huggingface.co/elya5/transnetv2) |
 
 > 说明：面向输入法后端场景，当前仅启用 CPU VAD（说话人分离 `speech-speaker-eres2net` 暂缓接入，接口返回 `501 DIARIZATION_DEFERRED`）。
 
@@ -81,6 +82,14 @@ acpm-desktop/
 - [04-model-registry-and-scheduling.md](docs/spec/04-model-registry-and-scheduling.md) — 模型清单、原子下载、LRU 驱逐与脱敏诊断
 - [05-console-ui-and-distribution.md](docs/spec/05-console-ui-and-distribution.md) — 控制台 UI、签名公证与分发
 - [openapi.yaml](docs/spec/openapi.yaml) — OpenAPI 3.1.0 接口契约
+
+## Agent Skill 安装 (`npx skills`)
+
+仓库内置官方 Agent Skill [`skills/acpm-audio`](skills/acpm-audio/SKILL.md)，涵盖 ASR、TTS/音色克隆、批量配音、CPU VAD 以及 TransNetV2 视频分镜切点检测：
+
+```bash
+npx skills add Happenmass/acpm-desktop --skill acpm-audio -g -y
+```
 
 ## 构建、测试与分发打包
 

@@ -1,11 +1,13 @@
 mod audio;
 mod pyannote_vad;
 mod runtime_lib;
+mod transnet_shot;
+mod video;
 
 use acpm_pal::default_telemetry;
 use acpm_protocol::{
-    ApiError, ApiErrorEnvelope, ErrorCode, FailureStage, ResourceVector, TimingMetrics, VadRequest,
-    VadResponse, WorkerCommand, WorkerFrame, WorkerState, FRAME_PREFIX,
+    ApiError, ApiErrorEnvelope, ErrorCode, FailureStage, ResourceVector, ShotDetectionRequest,
+    TimingMetrics, VadRequest, VadResponse, WorkerCommand, WorkerFrame, WorkerState, FRAME_PREFIX,
 };
 use chrono::Utc;
 use clap::Parser;
@@ -18,6 +20,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::watch;
+use transnet_shot::TransNetV2ShotDetector;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
@@ -52,6 +55,7 @@ struct SpeechState {
     model_id: String,
     token: String,
     vad: Option<Arc<PyannoteVad>>,
+    shot: Option<Arc<TransNetV2ShotDetector>>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -112,27 +116,56 @@ async fn main() {
     let load_start = Instant::now();
     let threads = args.threads.clamp(1, 8);
 
-    let seg_model = resolve_model_file(model_dir, &["segmentation.onnx", "model.onnx"]);
-    let Some(seg_path) = seg_model else {
-        emit_frame(&WorkerFrame::Error {
-            stage: FailureStage::ModelLoad,
-            detail: format!("MISSING_SEGMENTATION_ONNX in {}", model_dir.display()),
-            native_code: None,
-            fatal: true,
-        });
-        std::process::exit(3);
-    };
-
-    let vad = match PyannoteVad::load(&seg_path, threads) {
-        Ok(v) => Some(Arc::new(v)),
-        Err(err) => {
-            emit_frame(&WorkerFrame::Error {
-                stage: FailureStage::ModelLoad,
-                detail: err,
-                native_code: None,
-                fatal: true,
-            });
-            std::process::exit(4);
+    let (vad, shot) = match args.mode.as_str() {
+        "shot" => {
+            let shot_model = resolve_model_file(model_dir, &["transnetv2.onnx", "model.onnx"]);
+            let Some(shot_path) = shot_model else {
+                emit_frame(&WorkerFrame::Error {
+                    stage: FailureStage::ModelLoad,
+                    detail: format!("MISSING_TRANSNETV2_ONNX in {}", model_dir.display()),
+                    native_code: None,
+                    fatal: true,
+                });
+                std::process::exit(3);
+            };
+            let detector = match TransNetV2ShotDetector::load(&shot_path, threads) {
+                Ok(d) => Some(Arc::new(d)),
+                Err(err) => {
+                    emit_frame(&WorkerFrame::Error {
+                        stage: FailureStage::ModelLoad,
+                        detail: err,
+                        native_code: None,
+                        fatal: true,
+                    });
+                    std::process::exit(4);
+                }
+            };
+            (None, detector)
+        }
+        _ => {
+            let seg_model = resolve_model_file(model_dir, &["segmentation.onnx", "model.onnx"]);
+            let Some(seg_path) = seg_model else {
+                emit_frame(&WorkerFrame::Error {
+                    stage: FailureStage::ModelLoad,
+                    detail: format!("MISSING_SEGMENTATION_ONNX in {}", model_dir.display()),
+                    native_code: None,
+                    fatal: true,
+                });
+                std::process::exit(3);
+            };
+            let v = match PyannoteVad::load(&seg_path, threads) {
+                Ok(v) => Some(Arc::new(v)),
+                Err(err) => {
+                    emit_frame(&WorkerFrame::Error {
+                        stage: FailureStage::ModelLoad,
+                        detail: err,
+                        native_code: None,
+                        fatal: true,
+                    });
+                    std::process::exit(4);
+                }
+            };
+            (v, None)
         }
     };
 
@@ -147,6 +180,7 @@ async fn main() {
         model_id: args.model_id.clone(),
         token,
         vad,
+        shot,
         shutdown_tx: shutdown_tx.clone(),
     });
 
@@ -445,6 +479,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 "model_id": state.model_id,
                 "capabilities": {
                     "vad": state.vad.is_some(),
+                    "shot": state.shot.is_some(),
                     "diarization": false,
                 },
                 "memory": current_process_memory(),
@@ -531,6 +566,86 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         ErrorCode::InferenceFailed,
                         FailureStage::Inference,
                         "VAD_JOIN_ERROR",
+                        &e.to_string(),
+                        &request_id,
+                    )
+                    .await;
+                }
+            }
+        }
+        ("POST", "/infer/shots") => {
+            let parsed: ShotDetectionRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_api_error(
+                        &mut stream,
+                        ErrorCode::InvalidRequest,
+                        FailureStage::HttpAdmission,
+                        "INVALID_SHOT_REQUEST",
+                        &format!("Invalid /infer/shots JSON: {e}"),
+                        &request_id,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let Some(shot) = state.shot.clone() else {
+                write_api_error(
+                    &mut stream,
+                    ErrorCode::ModelNotInstalled,
+                    FailureStage::ModelPrepare,
+                    "SHOT_MODEL_NOT_LOADED",
+                    "TransNetV2 shot detection model is not loaded.",
+                    &request_id,
+                )
+                .await;
+                return;
+            };
+
+            let file_path = PathBuf::from(&parsed.file_path);
+            let threshold = parsed.threshold.unwrap_or(0.5);
+            let min_shot_frames = parsed.min_shot_frames.unwrap_or(6).max(1);
+            let detect_black = parsed.detect_black;
+            let include_predictions = parsed.include_predictions;
+
+            let res = tokio::task::spawn_blocking(move || {
+                shot.detect(
+                    &file_path,
+                    threshold,
+                    min_shot_frames,
+                    detect_black,
+                    include_predictions,
+                )
+            })
+            .await;
+
+            match res {
+                Ok(Ok(resp)) => {
+                    let bytes = serde_json::to_vec(&resp).unwrap();
+                    write_json_response(&mut stream, 200, &bytes, &request_id).await;
+                }
+                Ok(Err(msg)) => {
+                    let code = if Path::new(&parsed.file_path).is_file() {
+                        ErrorCode::InferenceFailed
+                    } else {
+                        ErrorCode::AudioValidationFailed
+                    };
+                    write_api_error(
+                        &mut stream,
+                        code,
+                        FailureStage::Inference,
+                        "SHOT_DETECTION_FAILED",
+                        &msg,
+                        &request_id,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    write_api_error(
+                        &mut stream,
+                        ErrorCode::InferenceFailed,
+                        FailureStage::Inference,
+                        "SHOT_JOIN_ERROR",
                         &e.to_string(),
                         &request_id,
                     )

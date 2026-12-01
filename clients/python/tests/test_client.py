@@ -264,6 +264,52 @@ class AcpmClientTests(unittest.TestCase):
         client.delete_model("qwen3-asr-0.6b", quant="4bit")
         self.assertEqual(calls[-1][0:2], ("DELETE", "/v1/models/qwen3-asr-0.6b?quant=4bit"))
 
+    def test_detect_shots_api(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def handler(req):
+            path = req.full_url.removeprefix("http://127.0.0.1:18790")
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            calls.append((req.get_method(), path, body))
+            return FakeResponse(
+                json.dumps(
+                    {
+                        "fps": 25.0,
+                        "frame_count": 100,
+                        "duration_ms": 4000,
+                        "threshold": 0.5,
+                        "usable_shot_count": 2,
+                        "shots": [
+                            {
+                                "shot_id": 1,
+                                "start_frame": 0,
+                                "end_frame": 49,
+                                "safe_start_frame": 0,
+                                "safe_end_frame": 49,
+                                "start_ms": 0,
+                                "end_ms": 2000,
+                                "duration_ms": 2000,
+                                "cut_conf": 1.0,
+                                "cut_source": "start",
+                                "gradual": False,
+                                "transition": False,
+                            }
+                        ],
+                        "black_segments": [],
+                        "review_weak_peaks": [],
+                    }
+                ).encode("utf-8")
+            )
+
+        opener = FakeOpener(handler)
+        client = AcpmClient("http://127.0.0.1:18790", "secret", caller="film-agent", opener=opener)
+        res = client.detect_shots("/tmp/ep1.mp4", threshold=0.45, include_predictions=True)
+        self.assertEqual(res["usable_shot_count"], 2)
+        self.assertEqual(calls[0][0:2], ("POST", "/v1/video/shots"))
+        self.assertEqual(calls[0][2]["model"], "video-shot-transnetv2")
+        self.assertEqual(calls[0][2]["threshold"], 0.45)
+        self.assertTrue(calls[0][2]["include_predictions"])
+
 
 if __name__ == "__main__":
     unittest.main()

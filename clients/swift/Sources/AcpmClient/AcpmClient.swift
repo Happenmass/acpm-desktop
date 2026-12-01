@@ -235,6 +235,13 @@ public final class AcpmClient: Sendable {
         try await sendJSON(method: "POST", path: "/v1/audio/vad", body: payload, priority: priority)
     }
 
+    public func detectShots(
+        _ payload: ShotDetectionRequest,
+        priority: Priority = .batch
+    ) async throws -> ShotDetectionResponse {
+        try await sendJSON(method: "POST", path: "/v1/video/shots", body: payload, priority: priority)
+    }
+
     public func listVoices() async throws -> [VoiceProfile] {
         let res: VoicesListResponse = try await sendJSON(
             method: "GET",

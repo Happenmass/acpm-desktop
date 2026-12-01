@@ -12,6 +12,7 @@ struct ModelsTabView: View {
         case asr = "ASR"
         case tts = "TTS"
         case vad = "VAD"
+        case shot = "SHOT"
 
         var id: String { rawValue }
     }
@@ -135,7 +136,7 @@ struct ModelsTabView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(maxWidth: 320)
+            .frame(maxWidth: 380)
 
             Spacer()
 
@@ -162,6 +163,7 @@ struct ModelsTabView: View {
                 case .asr: return m.capability == "asr"
                 case .tts: return m.capability == "tts"
                 case .vad: return m.capability == "vad"
+                case .shot: return m.capability == "shot"
                 }
             }
             .filter { m in

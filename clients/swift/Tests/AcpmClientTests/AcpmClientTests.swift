@@ -396,4 +396,88 @@ struct AcpmClientTests {
         let decoded = try JSONDecoder().decode(SystemStatusResponse.self, from: encoded)
         #expect(decoded == status)
     }
+
+    @Test func detectShotsEncodesRequestAndDecodesResponse() async throws {
+        final class ShotsMockURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var capturedPath: String?
+            nonisolated(unsafe) static var capturedBody: Data?
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                Self.capturedPath = request.url?.path
+                if let body = request.httpBody {
+                    Self.capturedBody = body
+                } else if let stream = request.httpBodyStream {
+                    stream.open()
+                    var buf = [UInt8](repeating: 0, count: 4096)
+                    var data = Data()
+                    while stream.hasBytesAvailable {
+                        let read = stream.read(&buf, maxLength: buf.count)
+                        if read <= 0 { break }
+                        data.append(buf, count: read)
+                    }
+                    stream.close()
+                    Self.capturedBody = data
+                }
+
+                let payload = """
+                {
+                  "fps": 25.0,
+                  "frame_count": 120,
+                  "duration_ms": 4800,
+                  "threshold": 0.5,
+                  "usable_shot_count": 2,
+                  "shots": [
+                    {
+                      "shot_id": 1,
+                      "start_frame": 0,
+                      "end_frame": 49,
+                      "safe_start_frame": 0,
+                      "safe_end_frame": 49,
+                      "start_ms": 0,
+                      "end_ms": 2000,
+                      "duration_ms": 2000,
+                      "cut_conf": 1.0,
+                      "cut_source": "start",
+                      "gradual": false,
+                      "transition": false
+                    }
+                  ],
+                  "black_segments": [],
+                  "review_weak_peaks": []
+                }
+                """
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(payload.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [ShotsMockURLProtocol.self]
+        let client = AcpmClient(
+            baseURL: URL(string: "http://127.0.0.1:18790")!,
+            token: "tok",
+            caller: "swift-test",
+            session: URLSession(configuration: cfg)
+        )
+
+        let res = try await client.detectShots(ShotDetectionRequest(filePath: "/tmp/clip.mp4", threshold: 0.5))
+        #expect(ShotsMockURLProtocol.capturedPath == "/v1/video/shots")
+        #expect(res.usableShotCount == 2)
+        #expect(res.shots.first?.cutSource == "start")
+        let sentData = try #require(ShotsMockURLProtocol.capturedBody)
+        let sentObj = try #require(JSONSerialization.jsonObject(with: sentData) as? [String: Any])
+        #expect(sentObj["model"] as? String == "video-shot-transnetv2")
+    }
 }

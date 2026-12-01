@@ -8,6 +8,7 @@ pub enum Capability {
     Asr,
     Tts,
     Vad,
+    Shot,
     Diarization,
 }
 

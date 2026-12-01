@@ -44,6 +44,7 @@ impl RuntimeDiscovery {
                 "asr".to_string(),
                 "tts".to_string(),
                 "vad".to_string(),
+                "shot".to_string(),
             ],
             mdns_hostname: None,
             mdns_base_url: None,

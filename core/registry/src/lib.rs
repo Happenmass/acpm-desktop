@@ -234,6 +234,18 @@ mod tests {
             .expect("platform=any variant resolves on mac");
         assert_eq!(vad_mac.engine, "sherpa-onnx");
         assert_eq!(vad_mac.files[0].size, 5_992_913);
+
+        let (shot_entry, shot_mac) = registry
+            .resolve_variant("video-shot-transnetv2", "darwin-arm64", None)
+            .expect("shot variant resolves on mac");
+        assert_eq!(shot_entry.capability, acpm_protocol::Capability::Shot);
+        assert_eq!(shot_mac.engine, "onnxruntime");
+        assert_eq!(shot_mac.files[0].size, 31_250_929);
+
+        let (_, shot_win) = registry
+            .resolve_variant("video-shot-transnetv2", "windows-x64", None)
+            .expect("shot variant resolves on windows");
+        assert_eq!(shot_win.engine, "onnxruntime");
     }
 
     #[test]
