@@ -281,6 +281,9 @@ if [[ "$DO_NOTARIZE" == "1" ]]; then
   if [[ "$CREATE_DMG" == "1" && -f "$DMG_PATH" ]]; then
     xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
     xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
+    (cd "$DIST_DIR" && shasum -a 256 "$(basename "$DMG_PATH")" > "$DMG_PATH.sha256")
+    echo "[package-macos-app] Notarized & stapled DMG checksum: $(cat "$DMG_PATH.sha256")"
   else
     NOTARY_ZIP="$DIST_DIR/AcpmRuntime-macos-arm64.zip"
     rm -f "$NOTARY_ZIP"
