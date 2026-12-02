@@ -19,6 +19,10 @@ struct MenuBarPopoverView: View {
                 availableUpdateBanner(update)
             }
 
+            if viewModel.skillSync.hasOutdatedTargets {
+                skillOutdatedBanner
+            }
+
             if let status = viewModel.status {
                 heroMemoryCard(status: status)
             } else if let msg = viewModel.lastErrorMessage, !viewModel.connected {
@@ -113,6 +117,29 @@ struct MenuBarPopoverView: View {
         .padding(.horizontal, AcpmTheme.Spacing.m)
         .padding(.vertical, 8)
         .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: AcpmTheme.innerCornerRadius, style: .continuous))
+    }
+
+    private var skillOutdatedBanner: some View {
+        HStack(spacing: AcpmTheme.Spacing.s) {
+            Image(systemName: "sparkles")
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("acpm-audio Skill 需同步至 v\(viewModel.skillSync.bundledVersion)")
+                    .font(.caption.weight(.semibold))
+                Text("检测到 \(viewModel.skillSync.outdatedCount) 个目录版本落后")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("立即同步") {
+                viewModel.syncAllOutdatedSkills()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, AcpmTheme.Spacing.m)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: AcpmTheme.innerCornerRadius, style: .continuous))
     }
 
     private func heroMemoryCard(status: SystemStatusResponse) -> some View {

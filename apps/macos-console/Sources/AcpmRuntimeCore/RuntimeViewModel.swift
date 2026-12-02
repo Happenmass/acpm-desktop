@@ -168,6 +168,7 @@ public final class RuntimeViewModel {
     public let audioPreviewer: VoiceAudioPreviewer
     public let hardwareRecommendation: HardwareRecommendation
     public let appUpdater: AppUpdater
+    public let skillSync: SkillSyncManager
     public var isInstallingAppUpdate = false
 
     private let userDefaults: UserDefaults
@@ -176,6 +177,7 @@ public final class RuntimeViewModel {
     private var toastDismissTask: Task<Void, Never>?
     private var playgroundLLMTask: Task<Void, Never>?
     private var hasAttemptedAutoLaunch = false
+    private var hasRunStartupSkillSync = false
 
     public init(
         daemonSupervisor: DaemonSupervisor = DaemonSupervisor(),
@@ -183,6 +185,7 @@ public final class RuntimeViewModel {
         audioPreviewer: VoiceAudioPreviewer = VoiceAudioPreviewer(),
         hardwareRecommendation: HardwareRecommendation = HardwareAdvisor.advise(),
         appUpdater: AppUpdater? = nil,
+        skillSync: SkillSyncManager? = nil,
         userDefaults: UserDefaults = .standard
     ) {
         self.daemonSupervisor = daemonSupervisor
@@ -190,6 +193,7 @@ public final class RuntimeViewModel {
         self.audioPreviewer = audioPreviewer
         self.hardwareRecommendation = hardwareRecommendation
         self.appUpdater = appUpdater ?? AppUpdater(userDefaults: userDefaults)
+        self.skillSync = skillSync ?? SkillSyncManager(userDefaults: userDefaults)
         self.userDefaults = userDefaults
 
         let savedAppearance = userDefaults.string(forKey: Self.appearanceDefaultsKey)
@@ -293,6 +297,39 @@ public final class RuntimeViewModel {
             }
         }
         appUpdater.startPeriodicChecks()
+        if !hasRunStartupSkillSync {
+            hasRunStartupSkillSync = true
+            let syncedCount = skillSync.performStartupCheckAndAutoSync()
+            if syncedCount > 0 {
+                showToast("已同步 acpm-audio Skill 至 v\(skillSync.bundledVersion)", kind: .success)
+            }
+        }
+    }
+
+    public func refreshSkillStatus() {
+        skillSync.refresh()
+    }
+
+    public func syncSkillTarget(_ kind: SkillTargetKind, forceOverwrite: Bool = false) {
+        do {
+            try skillSync.syncTarget(kind, forceOverwriteModified: forceOverwrite)
+            showToast("已将 \(kind.displayName) 的 acpm-audio 同步至 v\(skillSync.bundledVersion)", kind: .success)
+        } catch {
+            showToast(error.localizedDescription, kind: .error)
+        }
+    }
+
+    public func syncAllOutdatedSkills() {
+        do {
+            let count = try skillSync.syncAllOutdated(includeModified: false)
+            if count > 0 {
+                showToast("已同步 \(count) 个目录的 acpm-audio 至 v\(skillSync.bundledVersion)", kind: .success)
+            } else {
+                showToast("所有已安装的 Skill 均已是最新状态", kind: .info)
+            }
+        } catch {
+            showToast(error.localizedDescription, kind: .error)
+        }
     }
 
     public func stopMonitoring() {

@@ -13,6 +13,9 @@ struct SettingsView: View {
     @State private var customBudgetGB = 16
     @State private var showTierSaved = false
     @State private var showOverrideSaved = false
+    @State private var showProxySaved = false
+    @State private var proxyInput = ""
+    @State private var proxyValidationError: String?
     @State private var snippetKind: SnippetKind = .curl
 
     private enum SnippetKind: String, CaseIterable, Identifiable {
@@ -34,12 +37,19 @@ struct SettingsView: View {
             connectivityTab
                 .tabItem { Label("连接", systemImage: "network") }
 
+            skillsTab
+                .tabItem { Label("Skill", systemImage: "sparkles") }
+
             advancedTab
                 .tabItem { Label("高级", systemImage: "wrench.and.screwdriver") }
         }
         .padding(AcpmTheme.Spacing.l)
-        .frame(width: 620, height: 500)
-        .onAppear { syncFromConfig() }
+        .frame(width: 640, height: 540)
+        .onAppear {
+            syncFromConfig()
+            proxyInput = viewModel.appUpdater.proxyURLString
+            viewModel.refreshSkillStatus()
+        }
         .onChange(of: viewModel.config?.budgetTier) { _, _ in syncFromConfig() }
         .onChange(of: viewModel.config?.budgetOverrideMb) { _, _ in syncFromConfig() }
     }
@@ -109,6 +119,51 @@ struct SettingsView: View {
                     set: { updater.autoCheckUpdates = $0 }
                 )
             )
+
+            VStack(alignment: .leading, spacing: 6) {
+                LabeledContent("下载代理") {
+                    HStack(spacing: AcpmTheme.Spacing.s) {
+                        TextField("留空自动走系统代理 / TUN", text: $proxyInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption.monospaced())
+                            .frame(width: 220)
+                            .onSubmit {
+                                applyProxySetting()
+                            }
+
+                        Button("应用") {
+                            applyProxySetting()
+                        }
+                        .controlSize(.small)
+
+                        if !updater.proxyURLString.isEmpty || !proxyInput.isEmpty {
+                            Button("清除") {
+                                proxyInput = ""
+                                proxyValidationError = nil
+                                updater.proxyURLString = ""
+                                flashSaved($showProxySaved)
+                            }
+                            .controlSize(.small)
+                        }
+
+                        InlineSavedBadge(visible: showProxySaved)
+                    }
+                }
+
+                if let err = proxyValidationError {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text(
+                        updater.proxyURLString.isEmpty
+                            ? "当前：自动跟随 macOS 系统代理与 TUN（支持 http:// 或 socks5:// host:port）"
+                            : "当前指定代理：\(updater.proxyURLString)"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
 
             updateStatusRow(updater: updater)
 
@@ -192,7 +247,7 @@ struct SettingsView: View {
                 }
             }
 
-        case .downloading(let update, let progress, let downloadedBytes, let totalBytes):
+        case .downloading(let update, let progress, let downloadedBytes, let totalBytes, let bytesPerSecond):
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("正在下载 v\(update.version)…")
@@ -202,7 +257,10 @@ struct SettingsView: View {
                     let totalText = totalBytes > 0
                         ? " / \(HardwareAdvisor.formatBytes(UInt64(totalBytes)))"
                         : ""
-                    Text("\(downloadedText)\(totalText)")
+                    let speedText = bytesPerSecond > 0
+                        ? " · \(HardwareAdvisor.formatBytes(UInt64(bytesPerSecond)))/s"
+                        : ""
+                    Text("\(downloadedText)\(totalText)\(speedText)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                     Button("取消") {
@@ -461,9 +519,196 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                LabeledContent("视频分镜检测") {
+                    Text("TransNetV2 CPU ONNX")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var skillsTab: some View {
+        let manager = viewModel.skillSync
+        return Form {
+            Section("随应用内置 Skill") {
+                LabeledContent("Skill 名称") {
+                    Text(SkillSyncManager.skillName)
+                        .font(.callout.monospaced().weight(.medium))
+                }
+
+                LabeledContent("随包版本") {
+                    HStack(spacing: AcpmTheme.Spacing.s) {
+                        Text("v\(manager.bundledVersion)")
+                            .font(.callout.monospacedDigit())
+                        if let sha = manager.bundledSHA256 {
+                            Text("(\(sha.prefix(10)))")
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                LabeledContent("托管副本目录") {
+                    Text(RuntimeViewModel.abbreviateHomePath(manager.managedSkillURL.path))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+
+                Toggle(
+                    "应用启动与更新后自动同步 Skill",
+                    isOn: Binding(
+                        get: { manager.autoSyncSkills },
+                        set: { manager.autoSyncSkills = $0 }
+                    )
+                )
+
+                if !manager.hasBundledSkill {
+                    Text("未找到随包内置的 acpm-audio Skill，请重新下载安装完整应用包。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            Section {
+                ForEach(manager.targets) { target in
+                    HStack(spacing: AcpmTheme.Spacing.m) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: AcpmTheme.Spacing.s) {
+                                Text(target.kind.displayName)
+                                    .font(.callout.weight(.medium))
+                                skillStatusPill(for: target.status)
+                            }
+                            HStack(spacing: 6) {
+                                Text(RuntimeViewModel.abbreviateHomePath(target.targetURL.path))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                if target.installMode != .none {
+                                    Text("· \(target.installMode.label)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if let installedVer = target.installedVersion {
+                                    Text("· v\(installedVer)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        Spacer()
+
+                        skillActionControl(for: target, disabled: !manager.hasBundledSkill)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                HStack {
+                    Text("Agent Skill 目录状态")
+                    Spacer()
+                    if let syncedAt = manager.lastSyncedAt {
+                        Text("最近同步：\(syncedAt.formatted(date: .omitted, time: .shortened))")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } footer: {
+                HStack {
+                    Text("各 Agent 目录通过托管软链关联至应用维护的副本，之后升级应用即自动保持最新；本地修改会受保护。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("刷新检测") {
+                        viewModel.refreshSkillStatus()
+                    }
+                    .controlSize(.small)
+
+                    Button("全部同步") {
+                        viewModel.syncAllOutdatedSkills()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!manager.hasBundledSkill || !manager.hasOutdatedTargets)
+                }
+            }
+
+            if let err = manager.lastError {
+                Section("同步告警") {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func skillStatusPill(for status: SkillSyncStatus) -> some View {
+        switch status {
+        case .synced:
+            return StatusPill(label: "已同步", color: .green)
+        case .outdated(let installedVersion):
+            let suffix = installedVersion.map { " (\($0))" } ?? ""
+            return StatusPill(label: "需更新\(suffix)", color: .orange)
+        case .locallyModified(let baseVersion):
+            return StatusPill(label: "本地已修改 (\(baseVersion))", color: .yellow)
+        case .brokenSymlink:
+            return StatusPill(label: "软链失效", color: .red)
+        case .notInstalled:
+            return StatusPill(label: "未安装", color: .secondary)
+        }
+    }
+
+    @ViewBuilder
+    private func skillActionControl(for target: SkillTargetState, disabled: Bool) -> some View {
+        switch target.status {
+        case .synced:
+            if target.installMode == .managedSymlink {
+                Text("跟随更新")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Button("改用托管软链") {
+                    viewModel.syncSkillTarget(target.kind, forceOverwrite: true)
+                }
+                .controlSize(.small)
+                .disabled(disabled)
+            }
+        case .outdated, .brokenSymlink:
+            Button("同步") {
+                viewModel.syncSkillTarget(target.kind)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(disabled)
+        case .locallyModified:
+            Button("覆盖同步") {
+                viewModel.syncSkillTarget(target.kind, forceOverwrite: true)
+            }
+            .controlSize(.small)
+            .disabled(disabled)
+        case .notInstalled:
+            Button("安装") {
+                viewModel.syncSkillTarget(target.kind)
+            }
+            .controlSize(.small)
+            .disabled(disabled)
+        }
+    }
+
+    private func applyProxySetting() {
+        let trimmed = proxyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            _ = try AppUpdater.parseProxyURL(trimmed)
+            proxyInput = trimmed
+            proxyValidationError = nil
+            viewModel.appUpdater.proxyURLString = trimmed
+            flashSaved($showProxySaved)
+        } catch {
+            proxyValidationError = error.localizedDescription
+        }
     }
 
     private func syncFromConfig() {

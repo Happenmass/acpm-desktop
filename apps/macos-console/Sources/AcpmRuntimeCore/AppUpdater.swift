@@ -1,3 +1,4 @@
+import CFNetwork
 import CryptoKit
 import Foundation
 
@@ -35,12 +36,52 @@ public struct AvailableAppUpdate: Sendable, Equatable {
     }
 }
 
+public struct UpdateProxyConfig: Sendable, Equatable {
+    public let scheme: String
+    public let host: String
+    public let port: Int
+
+    public init(scheme: String, host: String, port: Int) {
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+    }
+
+    public var isSocks: Bool {
+        scheme == "socks" || scheme == "socks5" || scheme == "socks5h"
+    }
+
+    public var connectionProxyDictionary: [AnyHashable: Any] {
+        if isSocks {
+            return [
+                kCFNetworkProxiesSOCKSEnable as String: 1,
+                kCFNetworkProxiesSOCKSProxy as String: host,
+                kCFNetworkProxiesSOCKSPort as String: port,
+            ]
+        }
+        return [
+            kCFNetworkProxiesHTTPEnable as String: 1,
+            kCFNetworkProxiesHTTPProxy as String: host,
+            kCFNetworkProxiesHTTPPort as String: port,
+            kCFNetworkProxiesHTTPSEnable as String: 1,
+            kCFNetworkProxiesHTTPSProxy as String: host,
+            kCFNetworkProxiesHTTPSPort as String: port,
+        ]
+    }
+}
+
 public enum AppUpdateState: Sendable, Equatable {
     case idle
     case checking
     case upToDate(checkedAt: Date)
     case available(AvailableAppUpdate)
-    case downloading(update: AvailableAppUpdate, progress: Double, downloadedBytes: Int64, totalBytes: Int64)
+    case downloading(
+        update: AvailableAppUpdate,
+        progress: Double,
+        downloadedBytes: Int64,
+        totalBytes: Int64,
+        bytesPerSecond: Int64
+    )
     case verifying(update: AvailableAppUpdate)
     case installing(update: AvailableAppUpdate)
     case failed(message: String, releaseURL: URL?)
@@ -138,6 +179,7 @@ public final class AppUpdater {
 
     private static let autoCheckDefaultsKey = "acpm.autoCheckUpdates"
     private static let lastCheckAtDefaultsKey = "acpm.lastUpdateCheckAt"
+    private static let proxyURLDefaultsKey = "acpm.updateProxyURL"
     private static let periodicCheckInterval: TimeInterval = 6 * 60 * 60
 
     public var state: AppUpdateState = .idle
@@ -148,6 +190,20 @@ public final class AppUpdater {
                 startPeriodicChecks()
             } else {
                 stopPeriodicChecks()
+            }
+        }
+    }
+    public var proxyURLString: String {
+        didSet {
+            let trimmed = proxyURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed != proxyURLString {
+                proxyURLString = trimmed
+                return
+            }
+            if trimmed.isEmpty {
+                userDefaults.removeObject(forKey: Self.proxyURLDefaultsKey)
+            } else {
+                userDefaults.set(trimmed, forKey: Self.proxyURLDefaultsKey)
             }
         }
     }
@@ -166,12 +222,14 @@ public final class AppUpdater {
         self.bundle = bundle
         self.userDefaults = userDefaults
         self.currentVersion = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.2.1"
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.2.2"
 
         if userDefaults.object(forKey: Self.autoCheckDefaultsKey) == nil {
             userDefaults.set(true, forKey: Self.autoCheckDefaultsKey)
         }
         self.autoCheckUpdates = userDefaults.bool(forKey: Self.autoCheckDefaultsKey)
+        self.proxyURLString = (userDefaults.string(forKey: Self.proxyURLDefaultsKey) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let ts = userDefaults.double(forKey: Self.lastCheckAtDefaultsKey)
         self.lastCheckedAt = ts > 0 ? Date(timeIntervalSince1970: ts) : nil
     }
@@ -216,12 +274,20 @@ public final class AppUpdater {
         }
 
         do {
+            let config = try Self.makeSessionConfiguration(
+                proxyURLString: proxyURLString,
+                requestTimeout: 20,
+                resourceTimeout: 30
+            )
+            let session = URLSession(configuration: config)
+            defer { session.finishTasksAndInvalidate() }
+
             var request = URLRequest(url: Self.latestReleaseAPIURL)
             request.timeoutInterval = 20
             request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             request.setValue("AcpmRuntime/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 throw AppUpdaterError.networkFailure("检查更新失败：无效的 HTTP 响应。")
             }
@@ -251,7 +317,7 @@ public final class AppUpdater {
         guard let task = downloadTask else { return }
         task.cancel()
         downloadTask = nil
-        if case .downloading(let update, _, _, _) = state {
+        if case .downloading(let update, _, _, _, _) = state {
             state = .available(update)
         } else if case .verifying(let update) = state {
             state = .available(update)
@@ -267,12 +333,14 @@ public final class AppUpdater {
         case .writableApp(let installedURL):
             let currentBundle = self.bundle
             let currentVer = self.currentVersion
+            let proxyURL = self.proxyURLString
             let task = Task<StagedAppUpdate, Error> {
                 try await performDownloadAndStage(
                     update: update,
                     installedURL: installedURL,
                     currentBundle: currentBundle,
-                    currentVersion: currentVer
+                    currentVersion: currentVer,
+                    proxyURLString: proxyURL
                 )
             }
             self.downloadTask = task
@@ -289,7 +357,8 @@ public final class AppUpdater {
         update: AvailableAppUpdate,
         installedURL: URL,
         currentBundle: Bundle,
-        currentVersion: String
+        currentVersion: String,
+        proxyURLString: String
     ) async throws -> StagedAppUpdate {
         let fm = FileManager.default
         let cachesRoot = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
@@ -308,19 +377,33 @@ public final class AppUpdater {
         }
 
         do {
+            let metadataConfig = try Self.makeSessionConfiguration(
+                proxyURLString: proxyURLString,
+                requestTimeout: 20,
+                resourceTimeout: 30
+            )
+            let downloadConfig = try Self.makeSessionConfiguration(
+                proxyURLString: proxyURLString,
+                requestTimeout: 60,
+                resourceTimeout: 1800
+            )
+
             state = .downloading(
                 update: update,
                 progress: 0,
                 downloadedBytes: 0,
-                totalBytes: update.dmgSize ?? 0
+                totalBytes: update.dmgSize ?? 0,
+                bytesPerSecond: 0
             )
 
             let expectedSHA256: String
             if let shaURL = update.sha256URL {
+                let shaSession = URLSession(configuration: metadataConfig)
+                defer { shaSession.finishTasksAndInvalidate() }
                 var shaReq = URLRequest(url: shaURL)
                 shaReq.timeoutInterval = 20
                 shaReq.setValue("AcpmRuntime/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-                let (shaData, shaResp) = try await URLSession.shared.data(for: shaReq)
+                let (shaData, shaResp) = try await shaSession.data(for: shaReq)
                 guard let http = shaResp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                     throw AppUpdaterError.networkFailure("下载 SHA-256 校验文件失败。")
                 }
@@ -339,63 +422,37 @@ public final class AppUpdater {
 
             let dmgPath = stagingDir.appendingPathComponent(Self.dmgAssetName)
             var dmgReq = URLRequest(url: update.dmgURL)
-            dmgReq.timeoutInterval = 300
+            dmgReq.timeoutInterval = 60
             dmgReq.setValue("AcpmRuntime/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
-            let (bytesStream, dmgResponse) = try await URLSession.shared.bytes(for: dmgReq)
-            guard let dmgHttp = dmgResponse as? HTTPURLResponse, (200...299).contains(dmgHttp.statusCode) else {
-                throw AppUpdaterError.networkFailure("下载更新镜像失败。")
-            }
-
-            let expectedLength = dmgResponse.expectedContentLength > 0
-                ? dmgResponse.expectedContentLength
-                : (update.dmgSize ?? 0)
-
-            fm.createFile(atPath: dmgPath.path, contents: nil)
-            let handle = try FileHandle(forWritingTo: dmgPath)
-            defer { try? handle.close() }
-
-            var hasher = SHA256()
-            var buffer: [UInt8] = []
-            buffer.reserveCapacity(65_536)
-            var downloadedBytes: Int64 = 0
-            var lastProgressEmit = Date.distantPast
-
-            for try await byte in bytesStream {
-                try Task.checkCancellation()
-                buffer.append(byte)
-                if buffer.count >= 65_536 {
-                    let chunk = Data(buffer)
-                    try handle.write(contentsOf: chunk)
-                    hasher.update(data: chunk)
-                    downloadedBytes += Int64(chunk.count)
-                    buffer.removeAll(keepingCapacity: true)
-
-                    let now = Date()
-                    if now.timeIntervalSince(lastProgressEmit) >= 0.1 {
-                        lastProgressEmit = now
-                        let fraction = expectedLength > 0
-                            ? min(1.0, Double(downloadedBytes) / Double(expectedLength))
-                            : 0.0
-                        state = .downloading(
-                            update: update,
-                            progress: fraction,
-                            downloadedBytes: downloadedBytes,
-                            totalBytes: expectedLength
-                        )
-                    }
+            let fallbackTotal = update.dmgSize ?? 0
+            try await Self.downloadFile(
+                request: dmgReq,
+                to: dmgPath,
+                fallbackTotalBytes: fallbackTotal,
+                configuration: downloadConfig
+            ) { [weak self] downloadedBytes, totalBytes, bytesPerSecond in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    guard case .downloading = self.state else { return }
+                    let resolvedTotal = totalBytes > 0 ? totalBytes : fallbackTotal
+                    let fraction = resolvedTotal > 0
+                        ? min(1.0, Double(downloadedBytes) / Double(resolvedTotal))
+                        : 0.0
+                    self.state = .downloading(
+                        update: update,
+                        progress: fraction,
+                        downloadedBytes: downloadedBytes,
+                        totalBytes: resolvedTotal,
+                        bytesPerSecond: bytesPerSecond
+                    )
                 }
             }
-            if !buffer.isEmpty {
-                let chunk = Data(buffer)
-                try handle.write(contentsOf: chunk)
-                hasher.update(data: chunk)
-                downloadedBytes += Int64(chunk.count)
-            }
-            try handle.synchronize()
 
             state = .verifying(update: update)
-            let actualSHA256 = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            let actualSHA256 = try await Task.detached(priority: .userInitiated) {
+                try Self.sha256Hex(of: dmgPath)
+            }.value
             guard actualSHA256 == expectedSHA256 else {
                 throw AppUpdaterError.checksumMismatch(expected: expectedSHA256, actual: actualSHA256)
             }
@@ -454,6 +511,228 @@ public final class AppUpdater {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try process.run()
+    }
+
+    // MARK: - Proxy & Background Download Engine
+
+    public nonisolated static func parseProxyURL(_ raw: String) throws -> UpdateProxyConfig? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return nil
+        }
+
+        let normalized = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard let components = URLComponents(string: normalized),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !host.isEmpty,
+              let port = components.port,
+              (1...65535).contains(port),
+              components.path.isEmpty || components.path == "/"
+        else {
+            throw AppUpdaterError.networkFailure("代理地址格式无效，请使用如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891")
+        }
+
+        switch scheme {
+        case "http", "https", "socks", "socks5", "socks5h":
+            return UpdateProxyConfig(scheme: scheme, host: host, port: port)
+        default:
+            throw AppUpdaterError.networkFailure("不支持的代理协议（\(scheme)），仅支持 http / https / socks5。")
+        }
+    }
+
+    public nonisolated static func makeSessionConfiguration(
+        proxyURLString: String,
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval
+    ) throws -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
+        if let proxy = try parseProxyURL(proxyURLString) {
+            config.connectionProxyDictionary = proxy.connectionProxyDictionary
+        }
+        return config
+    }
+
+    public nonisolated static func downloadFile(
+        request: URLRequest,
+        to destinationURL: URL,
+        fallbackTotalBytes: Int64 = 0,
+        configuration: URLSessionConfiguration,
+        onProgress: @escaping @Sendable (_ downloadedBytes: Int64, _ totalBytes: Int64, _ bytesPerSecond: Int64) -> Void
+    ) async throws {
+        let queue = OperationQueue()
+        queue.name = "com.acpm.desktop.updater.download"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
+
+        let delegate = FileDownloadDelegate(
+            destinationURL: destinationURL,
+            fallbackTotalBytes: fallbackTotalBytes,
+            onProgress: onProgress
+        )
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: queue)
+        let task = session.downloadTask(with: request)
+        defer {
+            session.finishTasksAndInvalidate()
+        }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    task.cancel()
+                    session.invalidateAndCancel()
+                    return
+                }
+                delegate.attachContinuation(continuation)
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+            session.invalidateAndCancel()
+        }
+    }
+
+    private final class FileDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        private let destinationURL: URL
+        private let fallbackTotalBytes: Int64
+        private let onProgress: @Sendable (Int64, Int64, Int64) -> Void
+
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var pendingResult: Result<Void, Error>?
+        private var finished = false
+        private var lastProgressTime: CFAbsoluteTime
+        private var lastSampleTime: CFAbsoluteTime
+        private var lastSampleBytes: Int64 = 0
+        private var smoothedBytesPerSec: Double = 0
+
+        init(
+            destinationURL: URL,
+            fallbackTotalBytes: Int64,
+            onProgress: @escaping @Sendable (Int64, Int64, Int64) -> Void
+        ) {
+            self.destinationURL = destinationURL
+            self.fallbackTotalBytes = fallbackTotalBytes
+            self.onProgress = onProgress
+            let now = CFAbsoluteTimeGetCurrent()
+            self.lastProgressTime = now
+            self.lastSampleTime = now
+        }
+
+        func attachContinuation(_ continuation: CheckedContinuation<Void, Error>) {
+            lock.lock()
+            if let pending = pendingResult {
+                pendingResult = nil
+                finished = true
+                lock.unlock()
+                continuation.resume(with: pending)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        private func finish(_ result: Result<Void, Error>) {
+            lock.lock()
+            if finished {
+                lock.unlock()
+                return
+            }
+            finished = true
+            if let cont = continuation {
+                continuation = nil
+                lock.unlock()
+                cont.resume(with: result)
+            } else {
+                pendingResult = result
+                lock.unlock()
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            let now = CFAbsoluteTimeGetCurrent()
+            let total = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : fallbackTotalBytes
+
+            var emitPayload: (Int64, Int64, Int64)?
+            lock.lock()
+            let dtSample = now - lastSampleTime
+            if dtSample >= 0.1 {
+                let deltaBytes = max(0, totalBytesWritten - lastSampleBytes)
+                let instantSpeed = Double(deltaBytes) / dtSample
+                if smoothedBytesPerSec <= 0 {
+                    smoothedBytesPerSec = instantSpeed
+                } else {
+                    smoothedBytesPerSec = smoothedBytesPerSec * 0.65 + instantSpeed * 0.35
+                }
+                lastSampleTime = now
+                lastSampleBytes = totalBytesWritten
+            }
+            let isComplete = total > 0 && totalBytesWritten >= total
+            if (now - lastProgressTime) >= 0.2 || isComplete {
+                lastProgressTime = now
+                emitPayload = (
+                    totalBytesWritten,
+                    total,
+                    Int64(max(0, smoothedBytesPerSec.rounded()))
+                )
+            }
+            lock.unlock()
+
+            if let payload = emitPayload {
+                onProgress(payload.0, payload.1, payload.2)
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didFinishDownloadingTo location: URL
+        ) {
+            if let http = downloadTask.response as? HTTPURLResponse,
+               !(200...299).contains(http.statusCode)
+            {
+                finish(.failure(AppUpdaterError.networkFailure("下载更新镜像失败（HTTP \(http.statusCode)）。")))
+                return
+            }
+
+            do {
+                let fm = FileManager.default
+                if fm.fileExists(atPath: destinationURL.path) {
+                    try fm.removeItem(at: destinationURL)
+                }
+                try fm.moveItem(at: location, to: destinationURL)
+                finish(.success(()))
+            } catch {
+                finish(.failure(AppUpdaterError.networkFailure("保存下载安装包失败：\(error.localizedDescription)")))
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            didCompleteWithError error: Error?
+        ) {
+            if let error {
+                let nsErr = error as NSError
+                if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                    finish(.failure(CancellationError()))
+                } else {
+                    finish(.failure(AppUpdaterError.networkFailure("下载更新镜像失败：\(error.localizedDescription)")))
+                }
+            } else {
+                finish(.failure(AppUpdaterError.networkFailure("下载完成但未接收到安装文件。")))
+            }
+        }
     }
 
     // MARK: - Pure Parsing, Hashing & Verification Helpers

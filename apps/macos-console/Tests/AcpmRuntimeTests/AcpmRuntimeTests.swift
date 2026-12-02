@@ -1,6 +1,8 @@
 import AcpmClient
 import AcpmRuntimeCore
+import CFNetwork
 import Foundation
+import os
 import Testing
 
 struct AcpmRuntimeTests {
@@ -428,5 +430,159 @@ struct AcpmRuntimeTests {
         """
         #expect(AppUpdater.extractTeamIdentifier(fromCodesignOutput: teamOutput) == "299DDXTQH5")
         #expect(AppUpdater.extractTeamIdentifier(fromCodesignOutput: "TeamIdentifier=not set") == nil)
+    }
+
+    @Test func parsesUpdateProxyURLConfigurations() throws {
+        #expect(try AppUpdater.parseProxyURL("") == nil)
+        #expect(try AppUpdater.parseProxyURL("   \n ") == nil)
+
+        let bare = try #require(try AppUpdater.parseProxyURL("127.0.0.1:7890"))
+        #expect(bare.scheme == "http")
+        #expect(bare.host == "127.0.0.1")
+        #expect(bare.port == 7890)
+        #expect(!bare.isSocks)
+        #expect((bare.connectionProxyDictionary[kCFNetworkProxiesHTTPSEnable as String] as? Int) == 1)
+
+        let http = try #require(try AppUpdater.parseProxyURL("http://127.0.0.1:8888/"))
+        #expect(http.scheme == "http")
+        #expect(http.port == 8888)
+
+        let socks = try #require(try AppUpdater.parseProxyURL("socks5://127.0.0.1:7891"))
+        #expect(socks.isSocks)
+        #expect(socks.host == "127.0.0.1")
+        #expect(socks.port == 7891)
+        #expect((socks.connectionProxyDictionary[kCFNetworkProxiesSOCKSEnable as String] as? Int) == 1)
+
+        for bad in ["ftp://127.0.0.1:21", "http://127.0.0.1", "http://127.0.0.1:99999", "not a proxy"] {
+            #expect(throws: AppUpdaterError.self) {
+                _ = try AppUpdater.parseProxyURL(bad)
+            }
+        }
+    }
+
+    @Test func downloadsFileViaBackgroundURLSessionAndComputesSHA256() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acpm-dl-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let srcURL = tmp.appendingPathComponent("source.dmg")
+        let dstURL = tmp.appendingPathComponent("downloaded.dmg")
+        let payload = Data(repeating: 0x5A, count: 2 * 1024 * 1024)
+        try payload.write(to: srcURL)
+        let expectedHash = try AppUpdater.sha256Hex(of: srcURL)
+
+        let config = try AppUpdater.makeSessionConfiguration(
+            proxyURLString: "",
+            requestTimeout: 10,
+            resourceTimeout: 30
+        )
+        let progressState = OSAllocatedUnfairLock<Int64>(initialState: 0)
+        try await AppUpdater.downloadFile(
+            request: URLRequest(url: srcURL),
+            to: dstURL,
+            fallbackTotalBytes: Int64(payload.count),
+            configuration: config
+        ) { downloaded, _, _ in
+            progressState.withLock { $0 = max($0, downloaded) }
+        }
+
+        let actualHash = try AppUpdater.sha256Hex(of: dstURL)
+        #expect(actualHash == expectedHash)
+        let observedDownloaded = progressState.withLock { $0 }
+        #expect(observedDownloaded >= 0)
+    }
+
+    @Test @MainActor func skillSyncManagerInstallsDetectsOutdatedProtectsModifiedAndAutoSyncs() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("acpm-skill-sync-\(UUID().uuidString)")
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let bundledDir = root.appendingPathComponent("Bundle/Resources/skills/acpm-audio", isDirectory: true)
+        let homeDir = root.appendingPathComponent("Home", isDirectory: true)
+        let appSupportDir = root.appendingPathComponent("AppSupport", isDirectory: true)
+        for dir in [
+            bundledDir.appendingPathComponent("references", isDirectory: true),
+            bundledDir.appendingPathComponent("scripts", isDirectory: true),
+            homeDir.appendingPathComponent(".gemini/config/skills", isDirectory: true),
+            homeDir.appendingPathComponent(".agents/skills/acpm-audio", isDirectory: true),
+            homeDir.appendingPathComponent(".claude/skills/acpm-audio", isDirectory: true),
+        ] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        try Data("# acpm-audio v1\n".utf8).write(to: bundledDir.appendingPathComponent("SKILL.md"))
+        try Data("ref v1\n".utf8).write(to: bundledDir.appendingPathComponent("references/api-reference.md"))
+        try Data("print('v1')\n".utf8).write(to: bundledDir.appendingPathComponent("scripts/acpm_audio.py"))
+
+        // Outdated external directory copy (like npx skills) in ~/.agents/skills/acpm-audio
+        let agentsSkill = homeDir.appendingPathComponent(".agents/skills/acpm-audio")
+        try Data("# acpm-audio old\n".utf8).write(to: agentsSkill.appendingPathComponent("SKILL.md"))
+
+        // Locally modified copy with prior manifest in ~/.claude/skills/acpm-audio
+        let claudeSkill = homeDir.appendingPathComponent(".claude/skills/acpm-audio")
+        try Data("# acpm-audio custom edited\n".utf8).write(to: claudeSkill.appendingPathComponent("SKILL.md"))
+        let priorManifest = SkillManifest(
+            skillName: SkillSyncManager.skillName,
+            appVersion: "0.2.1",
+            contentSHA256: String(repeating: "a", count: 64),
+            files: ["SKILL.md": String(repeating: "a", count: 64)]
+        )
+        try SkillSyncManager.writeManifest(priorManifest, to: claudeSkill)
+
+        let suiteName = "com.acpm.skill.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = SkillSyncManager(
+            userDefaults: defaults,
+            homeDirectory: homeDir,
+            applicationSupportDirectory: appSupportDir,
+            bundledSkillDirectory: bundledDir,
+            appVersion: "0.2.2"
+        )
+
+        #expect(manager.hasBundledSkill)
+        let initialByKind = Dictionary(uniqueKeysWithValues: manager.targets.map { ($0.kind, $0) })
+        #expect(initialByKind[.antigravity]?.status == .notInstalled)
+        #expect(initialByKind[.agents]?.status == .outdated(installedVersion: nil))
+        #expect(initialByKind[.claude]?.status == .locallyModified(baseVersion: "0.2.1"))
+
+        // Install Antigravity target as managed symlink
+        try manager.syncTarget(.antigravity)
+        let afterInstall = Dictionary(uniqueKeysWithValues: manager.targets.map { ($0.kind, $0) })
+        #expect(afterInstall[.antigravity]?.status == .synced)
+        #expect(afterInstall[.antigravity]?.installMode == .managedSymlink)
+
+        // Startup auto-sync upgrades outdated ~/.agents copy without overwriting ~/.claude local edits
+        let syncedCount = manager.performStartupCheckAndAutoSync()
+        #expect(syncedCount == 1)
+        let afterAuto = Dictionary(uniqueKeysWithValues: manager.targets.map { ($0.kind, $0) })
+        #expect(afterAuto[.agents]?.status == .synced)
+        #expect(afterAuto[.agents]?.installMode == .managedSymlink)
+        #expect(afterAuto[.claude]?.status == .locallyModified(baseVersion: "0.2.1"))
+
+        // Explicit force overwrite syncs modified target
+        try manager.syncTarget(.claude, forceOverwriteModified: true)
+        let afterForce = Dictionary(uniqueKeysWithValues: manager.targets.map { ($0.kind, $0) })
+        #expect(afterForce[.claude]?.status == .synced)
+
+        // Simulate app upgrade to 0.2.3 changing bundled SKILL.md -> managed copy updates on launch
+        try Data("# acpm-audio v2\n".utf8).write(to: bundledDir.appendingPathComponent("SKILL.md"))
+        let upgraded = SkillSyncManager(
+            userDefaults: defaults,
+            homeDirectory: homeDir,
+            applicationSupportDirectory: appSupportDir,
+            bundledSkillDirectory: bundledDir,
+            appVersion: "0.2.3"
+        )
+        let upgradedCount = upgraded.performStartupCheckAndAutoSync()
+        #expect(upgradedCount == 3)
+        for kind in [SkillTargetKind.antigravity, .agents, .claude] {
+            let st = upgraded.targets.first { $0.kind == kind }
+            #expect(st?.status == .synced)
+            #expect(st?.installedVersion == "0.2.3")
+        }
     }
 }
