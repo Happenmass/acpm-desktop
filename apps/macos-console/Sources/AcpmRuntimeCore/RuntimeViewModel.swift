@@ -167,6 +167,8 @@ public final class RuntimeViewModel {
     public let loginItem: LoginItemManager
     public let audioPreviewer: VoiceAudioPreviewer
     public let hardwareRecommendation: HardwareRecommendation
+    public let appUpdater: AppUpdater
+    public var isInstallingAppUpdate = false
 
     private let userDefaults: UserDefaults
     private var pollingTask: Task<Void, Never>?
@@ -180,12 +182,14 @@ public final class RuntimeViewModel {
         loginItem: LoginItemManager = LoginItemManager(),
         audioPreviewer: VoiceAudioPreviewer = VoiceAudioPreviewer(),
         hardwareRecommendation: HardwareRecommendation = HardwareAdvisor.advise(),
+        appUpdater: AppUpdater? = nil,
         userDefaults: UserDefaults = .standard
     ) {
         self.daemonSupervisor = daemonSupervisor
         self.loginItem = loginItem
         self.audioPreviewer = audioPreviewer
         self.hardwareRecommendation = hardwareRecommendation
+        self.appUpdater = appUpdater ?? AppUpdater(userDefaults: userDefaults)
         self.userDefaults = userDefaults
 
         let savedAppearance = userDefaults.string(forKey: Self.appearanceDefaultsKey)
@@ -288,6 +292,7 @@ public final class RuntimeViewModel {
                 }
             }
         }
+        appUpdater.startPeriodicChecks()
     }
 
     public func stopMonitoring() {
@@ -297,6 +302,36 @@ public final class RuntimeViewModel {
         eventsTask = nil
         playgroundLLMTask?.cancel()
         playgroundLLMTask = nil
+        appUpdater.stopPeriodicChecks()
+    }
+
+    public func checkForUpdates(userInitiated: Bool = true) async {
+        await appUpdater.checkForUpdates(userInitiated: userInitiated)
+    }
+
+    public func installAvailableUpdate() async {
+        let update: AvailableAppUpdate
+        switch appUpdater.state {
+        case .available(let u):
+            update = u
+        default:
+            return
+        }
+
+        do {
+            let staged = try await appUpdater.downloadAndStageUpdate(update)
+            isInstallingAppUpdate = true
+            stopMonitoring()
+            audioPreviewer.stop()
+            daemonSupervisor.stopManagedDaemonIfOwned()
+            try appUpdater.launchStagedInstaller(staged)
+            NSApp.terminate(nil)
+        } catch is CancellationError {
+            isInstallingAppUpdate = false
+        } catch {
+            isInstallingAppUpdate = false
+            showToast("更新失败：\(error.localizedDescription)", kind: .error)
+        }
     }
 
     public func ensureDaemonRunningAndRefresh() async {

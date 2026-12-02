@@ -488,6 +488,20 @@ final class StatusBarController: NSObject, NSWindowDelegate, NSPopoverDelegate {
         exportDiag.target = self
         menu.addItem(exportDiag)
 
+        let updateTitle: String
+        if case .available(let update) = viewModel.appUpdater.state {
+            updateTitle = "发现新版本 v\(update.version) — 立即更新…"
+        } else {
+            updateTitle = "检查更新…"
+        }
+        let checkUpdateItem = NSMenuItem(
+            title: updateTitle,
+            action: #selector(checkForUpdatesMenuAction),
+            keyEquivalent: ""
+        )
+        checkUpdateItem.target = self
+        menu.addItem(checkUpdateItem)
+
         let aboutItem = NSMenuItem(
             title: "关于 \(AcpmTheme.productName)",
             action: #selector(openAboutFromMenu),
@@ -562,7 +576,7 @@ final class StatusBarController: NSObject, NSWindowDelegate, NSPopoverDelegate {
             )
             let hosting = NSHostingController(rootView: root)
             let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 640, height: 470),
+                contentRect: NSRect(x: 0, y: 0, width: 640, height: 520),
                 styleMask: [.titled, .closable],
                 backing: .buffered,
                 defer: false
@@ -591,6 +605,12 @@ final class StatusBarController: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
     func confirmAndQuitIfNeeded() -> NSApplication.TerminateReply {
         closePopover()
+        if viewModel.isInstallingAppUpdate {
+            viewModel.stopMonitoring()
+            viewModel.audioPreviewer.stop()
+            viewModel.daemonSupervisor.stopManagedDaemonIfOwned()
+            return .terminateNow
+        }
         guard viewModel.connected else {
             viewModel.stopMonitoring()
             viewModel.audioPreviewer.stop()
@@ -716,6 +736,15 @@ final class StatusBarController: NSObject, NSWindowDelegate, NSPopoverDelegate {
 
     @objc private func exportDiagnosticsFromMenu() {
         exportDiagnosticsWithSavePanel()
+    }
+
+    func checkForUpdatesFromMenu() {
+        showSettingsWindow()
+        Task { await viewModel.checkForUpdates(userInitiated: true) }
+    }
+
+    @objc private func checkForUpdatesMenuAction() {
+        checkForUpdatesFromMenu()
     }
 
     @objc private func openAboutFromMenu() {

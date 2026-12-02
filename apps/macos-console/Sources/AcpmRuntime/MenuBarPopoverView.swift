@@ -15,6 +15,10 @@ struct MenuBarPopoverView: View {
         VStack(alignment: .leading, spacing: AcpmTheme.Spacing.m) {
             headerSection
 
+            if case .available(let update) = viewModel.appUpdater.state {
+                availableUpdateBanner(update)
+            }
+
             if let status = viewModel.status {
                 heroMemoryCard(status: status)
             } else if let msg = viewModel.lastErrorMessage, !viewModel.connected {
@@ -85,6 +89,30 @@ struct MenuBarPopoverView: View {
             .buttonStyle(.borderless)
             .help("打开设置 (⌘,)")
         }
+    }
+
+    private func availableUpdateBanner(_ update: AvailableAppUpdate) -> some View {
+        HStack(spacing: AcpmTheme.Spacing.s) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("发现新版本 v\(update.version)")
+                    .font(.caption.weight(.semibold))
+                Text("可下载并自动替换当前应用")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("查看更新") {
+                onClose()
+                onOpenSettings()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, AcpmTheme.Spacing.m)
+        .padding(.vertical, 8)
+        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: AcpmTheme.innerCornerRadius, style: .continuous))
     }
 
     private func heroMemoryCard(status: SystemStatusResponse) -> some View {

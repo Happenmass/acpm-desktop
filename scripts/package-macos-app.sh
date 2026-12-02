@@ -10,6 +10,7 @@ INFO_PLIST="$PACKAGING_DIR/Info.plist"
 APP_ICON_ICNS="$PACKAGING_DIR/AppIcon.icns"
 DMG_BG_PNG="$PACKAGING_DIR/dmg-background.png"
 REGISTRY_SRC="$ROOT_DIR/manifests/registry.example.json"
+INSTALL_UPDATE_SCRIPT="$ROOT_DIR/scripts/install-mac-update.sh"
 METALLIB_SRC="$ROOT_DIR/.cache/mlx-metallib/0.33.0/default.metallib"
 ORT_DYLIB_SRC="$ROOT_DIR/.cache/sherpa-onnx/v2.0.3/lib/libonnxruntime.dylib"
 VAD_ONNX_SRC="$ROOT_DIR/.cache/sherpa-onnx/models/speech-vad-pyannote/segmentation.onnx"
@@ -69,7 +70,7 @@ ACPMD_BIN="$ROOT_DIR/core/target/release/acpmd"
 WORKER_MLX_BIN="$MLX_BIN_DIR/acpm-worker-mlx"
 WORKER_SPEECH_BIN="$ROOT_DIR/core/target/release/acpm-worker-speech"
 
-for req_file in "$ACPM_CONSOLE_BIN" "$ACPMD_BIN" "$WORKER_MLX_BIN" "$WORKER_SPEECH_BIN" "$METALLIB_SRC" "$ORT_DYLIB_SRC" "$VAD_ONNX_SRC" "$REGISTRY_SRC" "$INFO_PLIST" "$ENTITLEMENTS" "$APP_ICON_ICNS" "$DMG_BG_PNG"; do
+for req_file in "$ACPM_CONSOLE_BIN" "$ACPMD_BIN" "$WORKER_MLX_BIN" "$WORKER_SPEECH_BIN" "$METALLIB_SRC" "$ORT_DYLIB_SRC" "$VAD_ONNX_SRC" "$REGISTRY_SRC" "$INSTALL_UPDATE_SCRIPT" "$INFO_PLIST" "$ENTITLEMENTS" "$APP_ICON_ICNS" "$DMG_BG_PNG"; do
   if [[ ! -f "$req_file" ]]; then
     echo "[package-macos-app] Missing required artifact: $req_file" >&2
     exit 1
@@ -96,6 +97,7 @@ cp -f "$ORT_DYLIB_SRC" "$APP_DIR/Contents/Frameworks/libonnxruntime.dylib"
 cp -f "$METALLIB_SRC" "$APP_DIR/Contents/Resources/default.metallib"
 cp -f "$METALLIB_SRC" "$APP_DIR/Contents/Resources/mlx.metallib"
 cp -f "$REGISTRY_SRC" "$APP_DIR/Contents/Resources/default-registry.json"
+cp -f "$INSTALL_UPDATE_SCRIPT" "$APP_DIR/Contents/Resources/install-mac-update.sh"
 cp -f "$APP_ICON_ICNS" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp -f "$VAD_ONNX_SRC" "$APP_DIR/Contents/Resources/models/speech-vad-pyannote/segmentation.onnx"
 
@@ -103,7 +105,8 @@ chmod 755 "$APP_DIR/Contents/MacOS/AcpmRuntime" \
           "$APP_DIR/Contents/Helpers/acpmd" \
           "$APP_DIR/Contents/Helpers/acpm-worker-mlx" \
           "$APP_DIR/Contents/Helpers/acpm-worker-speech" \
-          "$APP_DIR/Contents/Frameworks/libonnxruntime.dylib"
+          "$APP_DIR/Contents/Frameworks/libonnxruntime.dylib" \
+          "$APP_DIR/Contents/Resources/install-mac-update.sh"
 
 sign_item() {
   local target="$1"

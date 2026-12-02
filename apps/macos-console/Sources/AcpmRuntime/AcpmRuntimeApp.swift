@@ -76,6 +76,9 @@ struct AcpmRuntimeApp: App {
             }
 
             CommandGroup(replacing: .help) {
+                Button("检查更新…") {
+                    appDelegate.statusBarController?.checkForUpdatesFromMenu()
+                }
                 Button("快速配置向导…") {
                     appDelegate.statusBarController?.showConsoleWindow(tab: .overview, openOnboarding: true)
                 }

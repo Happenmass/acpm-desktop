@@ -335,4 +335,98 @@ struct AcpmRuntimeTests {
         #expect(vmReloaded.appearance == .dark)
         #expect(vmReloaded.hasCompletedOnboarding == true)
     }
+
+    @Test func comparesSemanticVersionsAccurately() {
+        #expect(AppUpdater.isNewerVersion("v0.2.1", than: "0.2.0"))
+        #expect(AppUpdater.isNewerVersion("0.3.0", than: "0.2.9"))
+        #expect(AppUpdater.isNewerVersion("1.0.0", than: "0.9.9"))
+        #expect(AppUpdater.isNewerVersion("0.2.1", than: "0.2.1-beta.1"))
+        #expect(!AppUpdater.isNewerVersion("0.2.0", than: "0.2.0"))
+        #expect(!AppUpdater.isNewerVersion("v0.2.0", than: "0.2.1"))
+        #expect(!AppUpdater.isNewerVersion("0.2.1-rc.1", than: "0.2.1"))
+        #expect(!AppUpdater.isNewerVersion("invalid", than: "0.2.0"))
+    }
+
+    @Test func parsesGitHubLatestReleaseAndRejectsDraftOrUntrustedHost() throws {
+        let validJSON = """
+        {
+          "tag_name": "v0.2.1",
+          "name": "AcpmRuntime v0.2.1",
+          "body": "Bug fixes and auto updater.",
+          "html_url": "https://github.com/Happenmass/acpm-desktop/releases/tag/v0.2.1",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "AcpmRuntime-macos-arm64.dmg",
+              "browser_download_url": "https://github.com/Happenmass/acpm-desktop/releases/download/v0.2.1/AcpmRuntime-macos-arm64.dmg",
+              "size": 48945216,
+              "digest": "sha256:51281786126c8db9282200fc26ecb9627d9885927933143484bce9868413ced3"
+            },
+            {
+              "name": "AcpmRuntime-macos-arm64.dmg.sha256",
+              "browser_download_url": "https://objects.githubusercontent.com/github-production-release-asset/AcpmRuntime-macos-arm64.dmg.sha256",
+              "size": 94
+            }
+          ]
+        }
+        """
+        let parsedUpdate = try AppUpdater.parseLatestRelease(Data(validJSON.utf8), currentVersion: "0.2.0")
+        let update = try #require(parsedUpdate)
+        #expect(update.version == "0.2.1")
+        #expect(update.dmgSize == 48945216)
+        #expect(update.expectedSHA256 == "51281786126c8db9282200fc26ecb9627d9885927933143484bce9868413ced3")
+        #expect(update.sha256URL != nil)
+
+        #expect(try AppUpdater.parseLatestRelease(Data(validJSON.utf8), currentVersion: "0.2.1") == nil)
+
+        let draftJSON = validJSON.replacingOccurrences(of: "\"draft\": false", with: "\"draft\": true")
+        #expect(try AppUpdater.parseLatestRelease(Data(draftJSON.utf8), currentVersion: "0.2.0") == nil)
+
+        let untrustedJSON = validJSON.replacingOccurrences(
+            of: "https://github.com/Happenmass/acpm-desktop/releases/download/v0.2.1/AcpmRuntime-macos-arm64.dmg",
+            with: "https://evil.example.com/AcpmRuntime-macos-arm64.dmg"
+        )
+        #expect(throws: AppUpdaterError.self) {
+            _ = try AppUpdater.parseLatestRelease(Data(untrustedJSON.utf8), currentVersion: "0.2.0")
+        }
+    }
+
+    @Test func parsesAndComputesSHA256Checksums() throws {
+        let validHash = "51281786126C8DB9282200FC26ECB9627D9885927933143484BCE9868413CED3"
+        #expect(AppUpdater.parseSHA256Text("\(validHash)  AcpmRuntime-macos-arm64.dmg\n") == validHash.lowercased())
+        #expect(AppUpdater.parseSHA256Text("sha256:\(validHash)") == validHash.lowercased())
+        #expect(AppUpdater.parseSHA256Text("not-a-hash") == nil)
+
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acpm-sha-test-\(UUID().uuidString).bin")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try Data("hello acpm".utf8).write(to: tmp)
+        let computed = try AppUpdater.sha256Hex(of: tmp)
+        #expect(computed == "ddc3d3c580e15abd99578210327d2830155dc51338410b75b2a290187f2a7645")
+    }
+
+    @Test func validatesWritableAppBundleInstallTargets() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("acpm-target-test-\(UUID().uuidString)")
+        let appURL = tmp.appendingPathComponent("AcpmRuntime.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let writable = AppUpdater.resolveInstallTarget(bundleURL: appURL)
+        #expect(writable == .writableApp(appURL.resolvingSymlinksInPath()))
+
+        let nonApp = AppUpdater.resolveInstallTarget(bundleURL: tmp.appendingPathComponent("AcpmRuntime"))
+        #expect(!nonApp.isWritableApp)
+
+        let dmgVolumeApp = URL(fileURLWithPath: "/Volumes/AcpmRuntime/AcpmRuntime.app")
+        #expect(!AppUpdater.resolveInstallTarget(bundleURL: dmgVolumeApp).isWritableApp)
+
+        let teamOutput = """
+        Identifier=com.acpm.desktop.runtime
+        TeamIdentifier=299DDXTQH5
+        """
+        #expect(AppUpdater.extractTeamIdentifier(fromCodesignOutput: teamOutput) == "299DDXTQH5")
+        #expect(AppUpdater.extractTeamIdentifier(fromCodesignOutput: "TeamIdentifier=not set") == nil)
+    }
 }

@@ -38,7 +38,7 @@ struct SettingsView: View {
                 .tabItem { Label("高级", systemImage: "wrench.and.screwdriver") }
         }
         .padding(AcpmTheme.Spacing.l)
-        .frame(width: 620, height: 450)
+        .frame(width: 620, height: 500)
         .onAppear { syncFromConfig() }
         .onChange(of: viewModel.config?.budgetTier) { _, _ in syncFromConfig() }
         .onChange(of: viewModel.config?.budgetOverrideMb) { _, _ in syncFromConfig() }
@@ -80,6 +80,8 @@ struct SettingsView: View {
                 }
             }
 
+            updateSection
+
             Section("快速引导") {
                 LabeledContent("本地模型扫描向导") {
                     Button("打开配置向导…") {
@@ -89,6 +91,169 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var updateSection: some View {
+        let updater = viewModel.appUpdater
+        return Section("软件更新") {
+            LabeledContent("当前版本") {
+                Text("v\(updater.currentVersion)")
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+
+            Toggle(
+                "自动检查更新",
+                isOn: Binding(
+                    get: { updater.autoCheckUpdates },
+                    set: { updater.autoCheckUpdates = $0 }
+                )
+            )
+
+            updateStatusRow(updater: updater)
+
+            if case .available(let update) = updater.state,
+               case .readOnlyOrNonApp(let reason) = updater.installTarget
+            {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                HStack {
+                    Spacer()
+                    Button("前往 GitHub 下载…") {
+                        NSWorkspace.shared.open(update.releasePageURL)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func updateStatusRow(updater: AppUpdater) -> some View {
+        switch updater.state {
+        case .idle:
+            LabeledContent("检查更新") {
+                HStack(spacing: AcpmTheme.Spacing.s) {
+                    if let last = updater.lastCheckedAt {
+                        Text("上次：\(last.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("检查更新") {
+                        Task { await viewModel.checkForUpdates(userInitiated: true) }
+                    }
+                }
+            }
+
+        case .checking:
+            LabeledContent("更新状态") {
+                HStack(spacing: AcpmTheme.Spacing.s) {
+                    ProgressView().controlSize(.small)
+                    Text("正在检查新版本…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+        case .upToDate(let checkedAt):
+            LabeledContent("更新状态") {
+                HStack(spacing: AcpmTheme.Spacing.s) {
+                    Text("已是最新（\(checkedAt.formatted(date: .omitted, time: .shortened))）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("重新检查") {
+                        Task { await viewModel.checkForUpdates(userInitiated: true) }
+                    }
+                }
+            }
+
+        case .available(let update):
+            VStack(alignment: .leading, spacing: AcpmTheme.Spacing.s) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("发现新版本 v\(update.version)")
+                            .font(.callout.weight(.semibold))
+                        if let size = update.dmgSize, size > 0 {
+                            Text("安装包大小：\(HardwareAdvisor.formatBytes(UInt64(size)))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Button("查看更新日志") {
+                        NSWorkspace.shared.open(update.releasePageURL)
+                    }
+                    if updater.installTarget.isWritableApp {
+                        Button("下载并安装") {
+                            Task { await viewModel.installAvailableUpdate() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+
+        case .downloading(let update, let progress, let downloadedBytes, let totalBytes):
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("正在下载 v\(update.version)…")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                    let downloadedText = HardwareAdvisor.formatBytes(UInt64(max(0, downloadedBytes)))
+                    let totalText = totalBytes > 0
+                        ? " / \(HardwareAdvisor.formatBytes(UInt64(totalBytes)))"
+                        : ""
+                    Text("\(downloadedText)\(totalText)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Button("取消") {
+                        updater.cancelDownload()
+                    }
+                    .controlSize(.small)
+                }
+                if totalBytes > 0 {
+                    ProgressView(value: progress, total: 1.0)
+                } else {
+                    ProgressView()
+                }
+            }
+
+        case .verifying(let update):
+            LabeledContent("正在校验") {
+                HStack(spacing: AcpmTheme.Spacing.s) {
+                    ProgressView().controlSize(.small)
+                    Text("正在校验 v\(update.version) 哈希与代码签名…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+        case .installing(let update):
+            LabeledContent("准备重启") {
+                HStack(spacing: AcpmTheme.Spacing.s) {
+                    ProgressView().controlSize(.small)
+                    Text("正在安装 v\(update.version) 并重启…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+        case .failed(let message, let releaseURL):
+            VStack(alignment: .leading, spacing: 6) {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                HStack {
+                    Button("重试") {
+                        Task { await viewModel.checkForUpdates(userInitiated: true) }
+                    }
+                    if let releaseURL {
+                        Button("前往 GitHub 下载…") {
+                            NSWorkspace.shared.open(releaseURL)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private var memoryTab: some View {
