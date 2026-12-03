@@ -67,6 +67,7 @@
 | `qwen3-tts-1.7b` | `tts` | 高质量音色克隆、指令可控合成（`instruct` / `VoiceDesign`） | MLX Community |
 | `speech-vad-pyannote` | `vad` | Pyannote Segmentation 3.0 CPU 语音活动检测（**随应用内置，开箱即用**） | `sherpa-onnx`（内置） |
 | `video-shot-transnetv2` | `shot` | TransNetV2 CPU ONNX 视频分镜切点、渐变与黑场安全帧检测 | [elya5/transnetv2](https://huggingface.co/elya5/transnetv2) |
+| `video-seg-sam2.1-large` | `segment` | Meta SAM 2.1 Hiera Large 视频目标跟踪分割（PyTorch MPS/CUDA 托管 Python 环境，输出 `.npz`） | [facebook/sam2.1-hiera-large](https://huggingface.co/facebook/sam2.1-hiera-large) |
 
 > 注：`acpmd` 会自动扫描标准 HuggingFace Hub 缓存（`~/.cache/huggingface/hub/models--...`）；实际已安装/就绪状态请以 `GET /v1/models` 返回的 `installed` 字段为准。
 
@@ -223,8 +224,8 @@ curl -sS -X POST "$ACPM_URL/v1/audio/transcriptions" \
 
 ### 3.5 参考音色库与语音合成（TTS）
 
-#### 管理音色档案
-- **注册音色 `POST /v1/audio/voices`**（支持 JSON `reference_audio` 路径，或 Multipart 上传 `audio`/`file` + `name`、`reference_text`、`language`、`notes`）：
+#### 管理音色档案（支持单音色多条参考音频与批量导入）
+- **注册音色 `POST /v1/audio/voices`**（支持创建空音色，或通过 JSON `reference_audio` / Multipart 上传 `audio` 建立初始片段；支持 `trim_silence`、`auto_transcribe`、`tags`、`style`）：
 ```bash
 curl -sS -X POST "$ACPM_URL/v1/audio/voices" \
   -H "Authorization: Bearer $ACPM_TOKEN" \
@@ -233,8 +234,13 @@ curl -sS -X POST "$ACPM_URL/v1/audio/voices" \
   -F "reference_text=大家好，欢迎收听今天的科技早报。" \
   -F "audio=@/path/to/ref.wav"
 ```
-- `GET /v1/audio/voices`：列出所有已注册 `voice_id`
-- `GET /v1/audio/voices/:id/sample`：获取原始参考音频（`audio/wav`）
+- `GET /v1/audio/voices`：列出所有已注册 `voice_id`（含 `clip_count`、`total_duration_ms`、`default_clip_id`、`tags`）
+- `PATCH /v1/audio/voices/:id`：更新音色名称、语言、备注或 `default_clip_id`
+- `GET /v1/audio/voices/:id/clips` / `POST /v1/audio/voices/:id/clips`：查看或批量追加参考片段（同音色按 WAV `sha256` 自动去重）
+- `PATCH /v1/audio/voices/:id/clips/:clip_id` / `GET .../sample` / `DELETE .../clips/:clip_id`：编辑、试听或删除单条片段
+- `POST /v1/audio/voices/:id/import`：批量导入已有 `acpm_ref_lib/index.json` 或本地音频目录
+- `POST /v1/audio/voices/:id/match`：只读试匹配接口，传入 `text` 与可选 `tags` 返回 Top-K 候选片段及得分
+- `GET /v1/audio/voices/:id/sample`：获取默认参考音频（`audio/wav`）
 - `DELETE /v1/audio/voices/:id`：删除音色档案
 
 #### 单句合成：`POST /v1/audio/speech`
@@ -246,12 +252,12 @@ curl -sS -X POST "$ACPM_URL/v1/audio/speech" \
   -d '{"model":"qwen3-tts-1.7b","voice":"v_xxx","input":"你好，欢迎体验本地音色克隆。","speed":1.0}' \
   --output out.wav
 ```
-  > 响应头会附带 `x-ai-audio-duration-ms`、`x-ai-timing-decode-ms`、`x-ai-voice-cache-hit` 等性能指标。
+  > 当 `voice` 指向多片段音色库时，服务端会自动匹配内容与句式最相近的参考片段（支持可选 `voice_clip_id`、`voice_tags`、`exclude_clip_ids`、`exclude_source`），并在响应头附带 `x-ai-matched-clip-id`、`x-ai-matched-score` 与 `x-ai-voice-cache-hit` 等指标。
 
-- **同机直接写盘返回元数据**（传入 `output_path`）：返回 JSON `{ "output_path", "bytes", "sample_rate", "duration_ms", "voice_cache_hit" }`。
+- **同机直接写盘返回元数据**（传入 `output_path`）：返回 JSON `{ "output_path", "bytes", "sample_rate", "duration_ms", "voice_cache_hit", "matched_clip_id", "matched_clip_score" }`。
 
 #### 可抢占批量配音作业
-适合生成有声书或大段对话；每个句段间隙可被 `X-AI-Priority: interactive`（例如言墨输入法）毫秒级抢占而不丢失已完成进度：
+适合生成有声书或大段对话；每个句段间隙可被 `X-AI-Priority: interactive`（例如言墨输入法）毫秒级抢占而不丢失已完成进度。对多片段音色会自动按句匹配参考片段并按 `matched_clip_id` 分组调度以最大化 64 槽位条件缓存命中：
 - `POST /v1/audio/speech/batches`（指定 `output_dir`、`voice` 及多句 `items: [{id, text, output_file}]`）
 - `GET /v1/audio/speech/batches/:id` / `GET /v1/audio/speech/batches/:id/events`（SSE 句级进度）
 - `POST /v1/audio/speech/batches/:id/{pause,resume,cancel}`
@@ -281,13 +287,54 @@ curl -sS -X POST "$ACPM_URL/v1/video/shots" \
 
 ---
 
-### 3.7 系统监控、热配置与诊断
+### 3.7 视频目标分割与跟踪（SAM 2.1）：`POST /v1/video/segments`
+
+由 `video-seg-sam2.1-large` 在托管的 PyTorch（Apple Silicon `mps` / Windows `cuda`）Worker 执行，用完按 `ephemeral` 策略空闲自动回收内存并接受高优先级请求调度。支持同机 JSON 传路径或跨设备 `multipart/form-data` 上传视频文件，输出与剪辑流水线兼容的压缩 `.npz` 掩膜（含 `masks` bool 与 `f0` int64）。
+
+- **统一运行时管理与本地缓存扫描**：
+  - `GET /v1/system/runtimes` / `GET /v1/system/runtimes/{id}`：统一检查 `mlx-swift`、`onnx-cpu`、`python-torch` 的就绪状态、设备、依赖包版本与可执行路径。
+  - `POST /v1/system/runtimes/{id}/setup`：触发 `uv` 创建 `<data_dir>/venvs/<runtime_id>` 并安装依赖（目前 `python-torch` 支持 `uv` 一键安装，返回 `202 Accepted`）。
+  - `PATCH /v1/system/runtimes/{id}`：支持 `{"executable_path": "/path/to/bin_or_python"}` 绑定自定义可执行文件，或 `{"clear_override": true}` 恢复自动发现（变更会自动停止对应 runtime 的空闲/在跑 Worker）。
+  - `POST /v1/models/scan`：基于 manifest 声明式 `weight_spec` 扫描 `<models_dir>`、`~/.cache/huggingface/hub` 与 `~/.cache/codex/models`（传入 `{"auto_bind": true}` 自动绑定未安装模型）。
+
+```bash
+curl -sS -X POST "$ACPM_URL/v1/video/segments" \
+  -H "Authorization: Bearer $ACPM_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "video-seg-sam2.1-large",
+    "file_path": "/tmp/episode.mp4",
+    "crop": "1920:1080:0:0",
+    "fps": 23.976,
+    "mask_scale": 0.5,
+    "jobs": [
+      {
+        "id": "seg_01",
+        "start_sec": 12.4,
+        "end_sec": 15.8,
+        "prompt_sec": 13.0,
+        "box": [0.25, 0.30, 0.65, 0.80],
+        "positive_points": [[0.45, 0.55]],
+        "output_path": "/tmp/seg_01.npz",
+        "skip_existing": true
+      }
+    ]
+  }'
+```
+
+---
+
+### 3.8 系统监控、热配置与诊断
 
 | 接口 | 说明 |
 | --- | --- |
 | `GET /v1/system/status` | 获取预算上限、已用统一内存、压力/热状态、活跃与排队请求数、各 Caller 计数 |
 | `GET /v1/system/events` | SSE 实时事件流（`model_state_changed` / `batch_progress` / `download_progress` / `config_changed` / `failure_recorded`） |
+| `POST /v1/models/scan` | 基于 manifest `weight_spec` 扫描本机权重缓存，可选 `auto_bind: true` 自动绑定 |
 | `GET / PATCH /v1/system/config` | 读取或热更新全局内存预算档位（`eco` / `balanced` / `performance`）与自定义 MB 上限 |
+| `GET /v1/system/runtimes` | 列出 `mlx-swift`、`onnx-cpu`、`python-torch` 等推理运行时状态、依赖与路径 |
+| `GET / PATCH /v1/system/runtimes/{id}` | 检查或绑定/重置指定运行时可执行文件（`executable_path` / `clear_override`） |
+| `POST /v1/system/runtimes/{id}/setup` | 通过 `uv` 一键安装/修复可托管的运行时虚拟环境（如 `python-torch`） |
 | `POST /v1/system/unload-all` | 一键卸载未常驻的空闲模型释放内存（可选 `{"include_pinned": true}`） |
 | `GET /v1/system/failures` | 读取最近脱敏后的结构化错误日志（不含音视频或用户文本） |
 

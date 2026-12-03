@@ -13,6 +13,7 @@ pub enum WorkerMode {
     Tts,
     Speech,
     Shot,
+    Segment,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import ipaddress
 import json
@@ -643,6 +644,221 @@ def cmd_shots(client: AcpmHttpClient, args: argparse.Namespace) -> None:
         print(f"  ... ({len(shots) - 50} more shots; pass -o shots.json or --json for full output)")
 
 
+def _parse_point_arg(raw: str) -> list[float]:
+    parts = [float(v.strip()) for v in raw.split(",")]
+    if len(parts) != 2:
+        raise AcpmCliError(f"Expected 'x,y' normalized coordinates, got '{raw}'.")
+    return parts
+
+
+def _normalize_segment_job(raw: dict[str, Any], *, skip_existing_default: bool) -> dict[str, Any]:
+    if "t" in raw and ("start_sec" not in raw or "end_sec" not in raw):
+        t_pair = raw["t"]
+        if not isinstance(t_pair, list) or len(t_pair) != 2:
+            raise AcpmCliError(f"Invalid legacy 't' range in job: {raw!r}")
+        start_sec = float(t_pair[0])
+        end_sec = float(t_pair[1])
+    else:
+        start_sec = float(raw["start_sec"])
+        end_sec = float(raw["end_sec"])
+
+    job: dict[str, Any] = {
+        "start_sec": start_sec,
+        "end_sec": end_sec,
+        "skip_existing": bool(raw.get("skip_existing", skip_existing_default)),
+    }
+    if raw.get("id") is not None:
+        job["id"] = str(raw["id"])
+    prompt_sec = raw.get("prompt_sec", raw.get("at"))
+    if prompt_sec is not None:
+        job["prompt_sec"] = float(prompt_sec)
+    if raw.get("box") is not None:
+        job["box"] = [float(v) for v in raw["box"]]
+    pos = raw.get("positive_points", raw.get("pos", []))
+    if pos:
+        job["positive_points"] = [[float(p[0]), float(p[1])] for p in pos]
+    neg = raw.get("negative_points", raw.get("neg", []))
+    if neg:
+        job["negative_points"] = [[float(p[0]), float(p[1])] for p in neg]
+    out = raw.get("output_path", raw.get("out"))
+    if out:
+        job["output_path"] = str(Path(str(out)).expanduser().resolve())
+    if raw.get("return_npz_base64"):
+        job["return_npz_base64"] = True
+    return job
+
+
+def cmd_segment(client: AcpmHttpClient, args: argparse.Namespace) -> None:
+    video_path = Path(args.video).expanduser().resolve()
+    if not video_path.is_file():
+        raise AcpmCliError(f"Video file does not exist: {video_path}")
+
+    skip_existing_default = not args.no_skip_existing
+    raw_jobs: list[dict[str, Any]]
+    if args.jobs_json:
+        jobs_file = Path(args.jobs_json).expanduser().resolve()
+        if not jobs_file.is_file():
+            raise AcpmCliError(f"Jobs JSON file does not exist: {jobs_file}")
+        parsed = json.loads(jobs_file.read_text(encoding="utf-8"))
+        if not isinstance(parsed, list) or not parsed:
+            raise AcpmCliError(f"Jobs JSON '{jobs_file}' must be a non-empty list.")
+        raw_jobs = [_normalize_segment_job(item, skip_existing_default=skip_existing_default) for item in parsed]
+    else:
+        if args.start is None or args.end is None:
+            raise AcpmCliError("Provide either --jobs-json <file> or both --start and --end.")
+        box_list: list[float] | None = None
+        if args.box:
+            box_parts = [float(v.strip()) for v in args.box.split(",")]
+            if len(box_parts) != 4:
+                raise AcpmCliError(f"--box expects 'x0,y0,x1,y1', got '{args.box}'.")
+            box_list = box_parts
+        pos_list = [_parse_point_arg(p) for p in (args.pos or [])]
+        neg_list = [_parse_point_arg(p) for p in (args.neg or [])]
+        if box_list is None and not pos_list:
+            raise AcpmCliError("Provide at least one prompt via --box or --pos.")
+        single: dict[str, Any] = {
+            "start_sec": float(args.start),
+            "end_sec": float(args.end),
+            "skip_existing": skip_existing_default,
+        }
+        if args.at is not None:
+            single["prompt_sec"] = float(args.at)
+        if box_list is not None:
+            single["box"] = box_list
+        if pos_list:
+            single["positive_points"] = pos_list
+        if neg_list:
+            single["negative_points"] = neg_list
+        if args.output:
+            single["output_path"] = str(Path(args.output).expanduser().resolve())
+        raw_jobs = [single]
+
+    resolved_model = select_model(client, "segment", args.model)
+    if client.conn.force_upload:
+        local_outputs = [j.get("output_path") for j in raw_jobs]
+        upload_jobs = []
+        for j in raw_jobs:
+            uj = dict(j)
+            uj.pop("output_path", None)
+            uj["return_npz_base64"] = True
+            upload_jobs.append(uj)
+        fields = [
+            ("model", resolved_model),
+            ("mask_scale", str(args.mask_scale)),
+            ("jobs", json.dumps(upload_jobs, ensure_ascii=False)),
+        ]
+        if args.crop:
+            fields.append(("crop", args.crop))
+        if args.fps is not None:
+            fields.append(("fps", str(args.fps)))
+        raw, _, _ = client.request_raw(
+            "POST",
+            "/v1/video/segments",
+            multipart_fields=fields,
+            multipart_files=[("file", video_path)],
+            priority=args.priority,
+        )
+        res = json.loads(raw.decode("utf-8"))
+        for idx, job_res in enumerate(res.get("jobs", [])):
+            target_out = local_outputs[idx] if idx < len(local_outputs) else None
+            b64 = job_res.pop("npz_base64", None)
+            if target_out and b64:
+                out_p = Path(target_out)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_bytes(base64.b64decode(b64))
+                job_res["output_path"] = str(out_p)
+    else:
+        payload: dict[str, Any] = {
+            "model": resolved_model,
+            "file_path": str(video_path),
+            "mask_scale": float(args.mask_scale),
+            "jobs": raw_jobs,
+        }
+        if args.crop:
+            payload["crop"] = args.crop
+        if args.fps is not None:
+            payload["fps"] = float(args.fps)
+        res = client.request_json("POST", "/v1/video/segments", payload=payload, priority=args.priority)
+
+    if getattr(args, "as_json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+
+    print(
+        f"SAM 2.1 segmented {len(res.get('jobs', []))} clip(s) on {res.get('device', '?')} "
+        f"({res.get('mask_width', 0)}x{res.get('mask_height', 0)} @ {res.get('fps', 0):.3f} fps)"
+    )
+    for idx, j in enumerate(res.get("jobs", []), 1):
+        status_tag = "skipped" if j.get("skipped") else f"{j.get('decode_ms', 0):.0f}ms"
+        out_info = j.get("output_path") or "(in-memory)"
+        print(
+            f"  #{idx} [{j.get('start_sec', 0):.2f}s..{j.get('end_sec', 0):.2f}s] "
+            f"frames={j.get('frame_count', 0)} cover_mean={j.get('cover_mean', 0):.3f} "
+            f"empty={j.get('empty_frames', 0)} ({status_tag}) -> {out_info}"
+        )
+
+
+def _print_runtime_status(status: dict[str, Any]) -> None:
+    ready_str = "READY" if status.get("ready") else f"NOT READY ({status.get('setup_phase', 'idle')})"
+    print(f"Runtime [{status.get('id', '?')}] ({status.get('display_name', '')}): {ready_str}")
+    print(f"  Kind:       {status.get('kind', '-')}")
+    print(f"  Executable: {status.get('executable_path') or '-'}")
+    if status.get("executable_override"):
+        print(f"  Override:   {status.get('executable_override')}")
+    if status.get("managed_dir"):
+        print(f"  Managed:    {status.get('managed_dir')}")
+    print(f"  Device:     {status.get('device') or '-'}")
+    packages = status.get("packages") or {}
+    if packages:
+        pkg_summary = ", ".join(f"{k}={v}" for k, v in packages.items())
+        print(f"  Packages:   {pkg_summary}")
+    if status.get("setup_message"):
+        print(f"  Status:     {status.get('setup_message')}")
+    if status.get("error"):
+        print(f"  Error:      {status.get('error')}")
+
+
+def cmd_runtime(client: AcpmHttpClient, args: argparse.Namespace) -> None:
+    action = args.runtime_action
+    if action == "list":
+        data = client.request_json("GET", "/v1/system/runtimes")
+        if getattr(args, "as_json", False):
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return
+        for rt in data.get("runtimes", []):
+            _print_runtime_status(rt)
+        return
+
+    runtime_id = args.runtime_id
+    if action == "status":
+        status = client.request_json("GET", f"/v1/system/runtimes/{runtime_id}")
+    elif action == "setup":
+        status = client.request_json("POST", f"/v1/system/runtimes/{runtime_id}/setup", payload={})
+        if args.wait:
+            while status.get("setup_phase") == "installing":
+                time.sleep(2.0)
+                status = client.request_json("GET", f"/v1/system/runtimes/{runtime_id}")
+    elif action == "set-path":
+        status = client.request_json(
+            "PATCH",
+            f"/v1/system/runtimes/{runtime_id}",
+            payload={"executable_path": str(Path(args.path).expanduser())},
+        )
+    elif action == "clear-path":
+        status = client.request_json(
+            "PATCH",
+            f"/v1/system/runtimes/{runtime_id}",
+            payload={"clear_override": True},
+        )
+    else:
+        raise RuntimeError(f"Unsupported runtime action: {action}")
+
+    if getattr(args, "as_json", False):
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+        return
+    _print_runtime_status(status)
+
+
 def cmd_asr(client: AcpmHttpClient, args: argparse.Namespace) -> None:
     with prepared_audio_input(args.audio) as audio_path:
         res = run_asr_once(
@@ -720,6 +936,14 @@ def cmd_tts(client: AcpmHttpClient, args: argparse.Namespace) -> None:
     }
     if voice_id:
         payload["voice"] = voice_id
+    if getattr(args, "clip_id", None):
+        payload["voice_clip_id"] = args.clip_id
+    if getattr(args, "voice_tags", None):
+        payload["voice_tags"] = [t.strip() for t in args.voice_tags.split(",") if t.strip()]
+    if getattr(args, "exclude_clips", None):
+        payload["exclude_clip_ids"] = [c.strip() for c in args.exclude_clips.split(",") if c.strip()]
+    if getattr(args, "exclude_source", None):
+        payload["exclude_source"] = args.exclude_source
     if args.instruct:
         payload["instruct"] = args.instruct
     if ref_audio_resolved:
@@ -745,6 +969,10 @@ def cmd_tts(client: AcpmHttpClient, args: argparse.Namespace) -> None:
                 "voice_cache_hit": headers.get("x-ai-voice-cache-hit", "false").lower() == "true",
                 "decode_ms": float(headers.get("x-ai-timing-decode-ms", 0.0)),
             }
+            if headers.get("x-ai-matched-clip-id"):
+                meta["matched_clip_id"] = headers["x-ai-matched-clip-id"]
+            if headers.get("x-ai-matched-score"):
+                meta["matched_clip_score"] = float(headers["x-ai-matched-score"])
 
         if not out_path.is_file() or out_path.stat().st_size <= 44:
             raise AcpmCliError(f"Synthesized WAV is missing or invalid: {out_path}")
@@ -754,7 +982,11 @@ def cmd_tts(client: AcpmHttpClient, args: argparse.Namespace) -> None:
         else:
             dur = meta.get("duration_ms", 0)
             cache = meta.get("voice_cache_hit", False)
-            print(f"Synthesized {dur} ms ({out_path.stat().st_size} bytes, voice_cache_hit={cache}) -> {out_path}")
+            clip_info = ""
+            if meta.get("matched_clip_id"):
+                sc = meta.get("matched_clip_score")
+                clip_info = f", clip={meta['matched_clip_id']}" + (f" ({sc:.3f})" if sc is not None else "")
+            print(f"Synthesized {dur} ms ({out_path.stat().st_size} bytes, voice_cache_hit={cache}{clip_info}) -> {out_path}")
 
         if args.play:
             play_wav_if_supported(out_path)
@@ -773,14 +1005,26 @@ def cmd_voice_list(client: AcpmHttpClient, args: argparse.Namespace) -> None:
         return
     for v in voices:
         lang = v.get("language") or "-"
-        dur = v.get("duration_ms", 0)
+        clips_n = v.get("clip_count", 1 if v.get("sha256") else 0)
+        dur = v.get("total_duration_ms") or v.get("duration_ms", 0)
         ref = (v.get("reference_text") or "").replace("\n", " ")
-        if len(ref) > 48:
-            ref = ref[:45] + "..."
-        print(f"{v['voice_id']}  {v['name']:18s}  lang={lang:4s}  {dur:5d}ms  {ref}")
+        if len(ref) > 44:
+            ref = ref[:41] + "..."
+        print(f"{v['voice_id']}  {v['name']:18s}  clips={clips_n:3d}  lang={lang:4s}  {dur:6d}ms  {ref}")
 
 
 def cmd_voice_register(client: AcpmHttpClient, args: argparse.Namespace) -> None:
+    tags = [t.strip() for t in (args.tags or "").split(",") if t.strip()]
+    if not args.audio:
+        payload: dict[str, Any] = {"name": args.name}
+        if args.language:
+            payload["language"] = args.language
+        if args.notes:
+            payload["notes"] = args.notes
+        profile = client.request_json("POST", "/v1/audio/voices", payload=payload)
+        print(json.dumps(profile, ensure_ascii=False, indent=2))
+        return
+
     with prepared_audio_input(args.audio) as audio_path:
         ref_text = args.ref_text
         if args.auto_ref_text and not ref_text:
@@ -801,6 +1045,12 @@ def cmd_voice_register(client: AcpmHttpClient, args: argparse.Namespace) -> None
                 fields.append(("language", args.language))
             if args.notes:
                 fields.append(("notes", args.notes))
+            if tags:
+                fields.append(("tags", ",".join(tags)))
+            if args.style:
+                fields.append(("style", args.style))
+            if args.trim_silence:
+                fields.append(("trim_silence", "true"))
             raw, _, _ = client.request_raw(
                 "POST",
                 "/v1/audio/voices",
@@ -809,16 +1059,131 @@ def cmd_voice_register(client: AcpmHttpClient, args: argparse.Namespace) -> None
             )
             profile = json.loads(raw.decode("utf-8"))
         else:
-            payload: dict[str, Any] = {"name": args.name, "reference_audio": str(audio_path)}
+            payload = {
+                "name": args.name,
+                "reference_audio": str(audio_path),
+                "trim_silence": bool(args.trim_silence),
+            }
             if ref_text:
                 payload["reference_text"] = ref_text
             if args.language:
                 payload["language"] = args.language
             if args.notes:
                 payload["notes"] = args.notes
+            if tags:
+                payload["tags"] = tags
+            if args.style:
+                payload["style"] = args.style
             profile = client.request_json("POST", "/v1/audio/voices", payload=payload)
 
     print(json.dumps(profile, ensure_ascii=False, indent=2))
+
+
+def cmd_voice_clips(client: AcpmHttpClient, args: argparse.Namespace) -> None:
+    voice_id = resolve_voice_id(client, args.voice)
+    detail = client.request_json("GET", f"/v1/audio/voices/{voice_id}/clips")
+    if getattr(args, "as_json", False):
+        print(json.dumps(detail, ensure_ascii=False, indent=2))
+        return
+    clips = detail.get("clips", [])
+    print(f"Voice {detail['voice']['name']} ({voice_id}): {len(clips)} clips")
+    for c in clips:
+        mark = "*" if c.get("is_default") else " "
+        tags = ",".join(c.get("tags", [])) or "-"
+        txt = (c.get("match_text") or c.get("reference_text") or "").replace("\n", " ")
+        if len(txt) > 48:
+            txt = txt[:45] + "..."
+        print(f" {mark} {c['clip_id']}  {c.get('duration_ms', 0):5d}ms  [{tags}]  {txt}")
+
+
+def cmd_voice_add_clip(client: AcpmHttpClient, args: argparse.Namespace) -> None:
+    voice_id = resolve_voice_id(client, args.voice)
+    tags = [t.strip() for t in (args.tags or "").split(",") if t.strip()]
+    if client.conn.force_upload:
+        fields: list[tuple[str, str]] = []
+        if args.ref_text:
+            fields.append(("reference_text", args.ref_text))
+        if tags:
+            fields.append(("tags", ",".join(tags)))
+        if args.style:
+            fields.append(("style", args.style))
+        if args.trim_silence:
+            fields.append(("trim_silence", "true"))
+        if args.auto_ref_text:
+            fields.append(("auto_transcribe", "true"))
+        if args.set_default:
+            fields.append(("set_default", "true"))
+        files = [("audio", Path(p).expanduser().resolve()) for p in args.audio]
+        raw, _, _ = client.request_raw(
+            "POST",
+            f"/v1/audio/voices/{voice_id}/clips",
+            multipart_fields=fields,
+            multipart_files=files,
+        )
+        res = json.loads(raw.decode("utf-8"))
+    else:
+        items = []
+        for idx, audio in enumerate(args.audio):
+            ap = str(Path(audio).expanduser().resolve())
+            items.append({
+                "reference_audio": ap,
+                "reference_text": args.ref_text if idx == 0 else None,
+                "tags": tags,
+                "style": args.style,
+                "trim_silence": bool(args.trim_silence),
+                "auto_transcribe": bool(args.auto_ref_text),
+                "set_default": bool(args.set_default and idx == 0),
+            })
+        res = client.request_json("POST", f"/v1/audio/voices/{voice_id}/clips", payload={"clips": items})
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_voice_import(client: AcpmHttpClient, args: argparse.Namespace) -> None:
+    if bool(args.index) == bool(args.dir):
+        raise AcpmCliError("Specify exactly one of --index or --dir.")
+    voice_id = resolve_voice_id(client, args.voice)
+    tags = [t.strip() for t in (args.tags or "").split(",") if t.strip()]
+    payload: dict[str, Any] = {
+        "trim_silence": bool(args.trim_silence),
+        "auto_transcribe": bool(args.auto_ref_text),
+        "update_if_duplicate": bool(args.update_duplicates),
+    }
+    if args.index:
+        payload["index_path"] = str(Path(args.index).expanduser().resolve())
+    if args.dir:
+        payload["dir_path"] = str(Path(args.dir).expanduser().resolve())
+    if args.base_dir:
+        payload["base_dir"] = str(Path(args.base_dir).expanduser().resolve())
+    if tags:
+        payload["default_tags"] = tags
+    res = client.request_json("POST", f"/v1/audio/voices/{voice_id}/import", payload=payload)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+
+
+def cmd_voice_match(client: AcpmHttpClient, args: argparse.Namespace) -> None:
+    voice_id = resolve_voice_id(client, args.voice)
+    tags = [t.strip() for t in (args.tags or "").split(",") if t.strip()]
+    payload: dict[str, Any] = {"text": args.text, "top_k": int(args.top_k)}
+    if tags:
+        payload["tags"] = tags
+    if args.style:
+        payload["style"] = args.style
+    res = client.request_json("POST", f"/v1/audio/voices/{voice_id}/match", payload=payload)
+    if getattr(args, "as_json", False):
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    print(f"Matched voice={voice_id} fallback={res.get('fallback_used')}:")
+    for c in res.get("candidates", []):
+        txt = (c.get("match_text") or c.get("reference_text") or "").replace("\n", " ")
+        if len(txt) > 60:
+            txt = txt[:57] + "..."
+        print(f"  {c['clip_id']}  score={c['score']:.4f}  lex={c['lexical_score']:.3f}  {txt}")
+
+
+def cmd_voice_delete_clip(client: AcpmHttpClient, args: argparse.Namespace) -> None:
+    voice_id = resolve_voice_id(client, args.voice)
+    res = client.request_json("DELETE", f"/v1/audio/voices/{voice_id}/clips/{args.clip_id}")
+    print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
 def cmd_voice_delete(client: AcpmHttpClient, args: argparse.Namespace) -> None:
@@ -941,7 +1306,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.set_defaults(handler=cmd_status)
 
     p_models = sub.add_parser("models", parents=[common], help="List AcpmRuntime models and installation state")
-    p_models.add_argument("--capability", choices=["asr", "tts", "vad", "shot", "llm"], help="Filter by capability")
+    p_models.add_argument("--capability", choices=["asr", "tts", "vad", "shot", "segment", "llm"], help="Filter by capability")
     p_models.set_defaults(handler=cmd_models)
 
     p_unload = sub.add_parser("unload", parents=[common], help="Unload idle models to reclaim unified memory")
@@ -967,6 +1332,48 @@ def build_parser() -> argparse.ArgumentParser:
     p_shots.add_argument("-o", "--output", default=None, help="Write full shot detection JSON to file")
     p_shots.set_defaults(handler=cmd_shots)
 
+    p_seg = sub.add_parser("segment", parents=[common], help="Track & segment video objects with SAM 2.1 (outputs .npz masks)")
+    p_seg.add_argument("video", help="Input video file path")
+    p_seg.add_argument("--jobs-json", default=None, help="JSON file of segment jobs (supports ACPM schema or legacy sam2_mask.py schema)")
+    p_seg.add_argument("--start", type=float, default=None, help="Single-job start time (seconds)")
+    p_seg.add_argument("--end", type=float, default=None, help="Single-job end time (seconds)")
+    p_seg.add_argument("--at", type=float, default=None, help="Prompt frame timestamp in seconds (defaults to --start)")
+    p_seg.add_argument("--box", default=None, help="Normalized prompt box x0,y0,x1,y1")
+    p_seg.add_argument("--pos", action="append", default=None, help="Normalized positive point x,y (repeatable)")
+    p_seg.add_argument("--neg", action="append", default=None, help="Normalized negative point x,y (repeatable)")
+    p_seg.add_argument("--crop", default=None, help="Optional ffmpeg crop w:h:x:y")
+    p_seg.add_argument("--fps", type=float, default=None, help="Override video FPS")
+    p_seg.add_argument("--mask-scale", type=float, default=0.5, help="Output mask scale relative to cropped frame (default: 0.5)")
+    p_seg.add_argument("--no-skip-existing", action="store_true", help="Re-run even if output .npz already exists")
+    p_seg.add_argument("--model", default=None, help="Segment model ID (defaults to video-seg-sam2.1-large)")
+    p_seg.add_argument("--priority", choices=SUPPORTED_PRIORITIES, default="batch", help="Request scheduling priority")
+    p_seg.add_argument("-o", "--output", default=None, help="Output .npz path for single-job mode")
+    p_seg.set_defaults(handler=cmd_segment)
+
+    p_rt = sub.add_parser("runtime", help="Inspect, provision, or configure AcpmRuntime execution environments")
+    rt_sub = p_rt.add_subparsers(dest="runtime_action", required=True)
+
+    p_rt_list = rt_sub.add_parser("list", parents=[common], help="List all registered runtimes")
+    p_rt_list.set_defaults(handler=cmd_runtime)
+
+    p_rt_status = rt_sub.add_parser("status", parents=[common], help="Inspect a runtime by ID (e.g. python-torch)")
+    p_rt_status.add_argument("runtime_id", help="Runtime ID (mlx-swift, onnx-cpu, python-torch)")
+    p_rt_status.set_defaults(handler=cmd_runtime)
+
+    p_rt_setup = rt_sub.add_parser("setup", parents=[common], help="Provision a managed runtime environment")
+    p_rt_setup.add_argument("runtime_id", help="Runtime ID to setup (e.g. python-torch)")
+    p_rt_setup.add_argument("--wait", action="store_true", help="Wait for setup installation to finish")
+    p_rt_setup.set_defaults(handler=cmd_runtime)
+
+    p_rt_set = rt_sub.add_parser("set-path", parents=[common], help="Bind a custom runtime executable/interpreter path")
+    p_rt_set.add_argument("runtime_id", help="Runtime ID")
+    p_rt_set.add_argument("path", help="Executable / Python interpreter path")
+    p_rt_set.set_defaults(handler=cmd_runtime)
+
+    p_rt_clear = rt_sub.add_parser("clear-path", parents=[common], help="Clear custom executable path override")
+    p_rt_clear.add_argument("runtime_id", help="Runtime ID")
+    p_rt_clear.set_defaults(handler=cmd_runtime)
+
     p_asr = sub.add_parser("asr", parents=[common], help="Transcribe audio/video to plain text, SRT subtitles, or JSON")
     p_asr.add_argument("audio", help="Input audio or video file path")
     p_asr.add_argument("--model", default=None, help="ASR model ID (auto-selects warm/MLX model when omitted)")
@@ -985,6 +1392,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_tts.add_argument("-o", "--output", default=None, help="Output WAV file path")
     p_tts.add_argument("--model", default=None, help="TTS model ID (auto-selects warm/installed model when omitted)")
     p_tts.add_argument("--voice", default=None, help="Registered voice ID or exact name")
+    p_tts.add_argument("--clip-id", default=None, help="Pin a specific clip ID inside the registered voice")
+    p_tts.add_argument("--voice-tags", default=None, help="Comma-separated tags to filter reference clip matching")
+    p_tts.add_argument("--exclude-clips", default=None, help="Comma-separated clip IDs to exclude (retry rotation)")
+    p_tts.add_argument("--exclude-source", default=None, help="Exclude clips from this source identifier")
     p_tts.add_argument("--ref-audio", default=None, help="Ad-hoc reference audio file path for cloning")
     p_tts.add_argument("--ref-text", default=None, help="Transcript matching --ref-audio (enables higher-fidelity ICL)")
     p_tts.add_argument("--auto-ref-text", action="store_true", help="Auto-transcribe --ref-audio via ASR first")
@@ -1001,14 +1412,56 @@ def build_parser() -> argparse.ArgumentParser:
     p_vl = v_sub.add_parser("list", parents=[common], help="List registered voices")
     p_vl.set_defaults(handler=cmd_voice_list)
 
-    p_vr = v_sub.add_parser("register", parents=[common], help="Register a persistent voice profile from reference audio")
+    p_vr = v_sub.add_parser("register", parents=[common], help="Register a persistent voice profile (empty or with reference audio)")
     p_vr.add_argument("--name", required=True, help="Display name for the voice")
-    p_vr.add_argument("--audio", required=True, help="Reference audio or video file (3–15s clean speech recommended)")
+    p_vr.add_argument("--audio", default=None, help="Optional initial reference audio or video file")
     p_vr.add_argument("--ref-text", default=None, help="Exact transcript of the reference audio")
     p_vr.add_argument("--auto-ref-text", action="store_true", help="Auto-transcribe reference audio via ASR")
+    p_vr.add_argument("--trim-silence", action="store_true", help="Trim leading/trailing silence to -45 dBFS")
+    p_vr.add_argument("--tags", default=None, help="Comma-separated tags for the initial clip")
+    p_vr.add_argument("--style", default=None, help="Optional style tag for the initial clip")
     p_vr.add_argument("--language", default=None, help="Language tag (e.g. zh, en)")
     p_vr.add_argument("--notes", default=None, help="Optional notes")
     p_vr.set_defaults(handler=cmd_voice_register)
+
+    p_vc = v_sub.add_parser("clips", parents=[common], help="List all reference clips inside a voice")
+    p_vc.add_argument("voice", help="Voice ID or name")
+    p_vc.set_defaults(handler=cmd_voice_clips)
+
+    p_vac = v_sub.add_parser("add-clip", parents=[common], help="Add one or more reference audio clips to a voice")
+    p_vac.add_argument("voice", help="Voice ID or name")
+    p_vac.add_argument("--audio", nargs="+", required=True, help="One or more audio files")
+    p_vac.add_argument("--ref-text", default=None, help="Transcript (applied when adding a single clip)")
+    p_vac.add_argument("--auto-ref-text", action="store_true", help="Auto-transcribe missing reference texts via ASR")
+    p_vac.add_argument("--trim-silence", action="store_true", help="Trim leading/trailing silence to -45 dBFS")
+    p_vac.add_argument("--tags", default=None, help="Comma-separated tags")
+    p_vac.add_argument("--style", default=None, help="Style label")
+    p_vac.add_argument("--set-default", action="store_true", help="Set first added clip as voice default")
+    p_vac.set_defaults(handler=cmd_voice_add_clip)
+
+    p_vi = v_sub.add_parser("import", parents=[common], help="Bulk import clips from an index.json or directory")
+    p_vi.add_argument("voice", help="Voice ID or name")
+    p_vi.add_argument("--index", default=None, help="Path to acpm_ref_lib index.json")
+    p_vi.add_argument("--dir", default=None, help="Directory of WAV/M4A/MP3 files (optional .txt sidecars)")
+    p_vi.add_argument("--base-dir", default=None, help="Optional base directory for relative paths in index.json")
+    p_vi.add_argument("--tags", default=None, help="Default comma-separated tags for imported clips")
+    p_vi.add_argument("--trim-silence", action="store_true", help="Trim silence during import")
+    p_vi.add_argument("--auto-ref-text", action="store_true", help="Auto-transcribe clips without transcripts")
+    p_vi.add_argument("--update-duplicates", action="store_true", help="Update metadata if duplicate sha256 exists")
+    p_vi.set_defaults(handler=cmd_voice_import)
+
+    p_vm = v_sub.add_parser("match", parents=[common], help="Preview top matching reference clips for a target text")
+    p_vm.add_argument("voice", help="Voice ID or name")
+    p_vm.add_argument("text", help="Target synthesis text")
+    p_vm.add_argument("--tags", default=None, help="Optional comma-separated tag filter")
+    p_vm.add_argument("--style", default=None, help="Optional style filter")
+    p_vm.add_argument("--top-k", type=int, default=5, help="Number of candidates to show (default: 5)")
+    p_vm.set_defaults(handler=cmd_voice_match)
+
+    p_vdc = v_sub.add_parser("delete-clip", parents=[common], help="Delete a single clip from a voice")
+    p_vdc.add_argument("voice", help="Voice ID or name")
+    p_vdc.add_argument("clip_id", help="Clip ID (c_...)")
+    p_vdc.set_defaults(handler=cmd_voice_delete_clip)
 
     p_vd = v_sub.add_parser("delete", parents=[common], help="Delete a registered voice by ID or name")
     p_vd.add_argument("voice", help="Voice ID or name")

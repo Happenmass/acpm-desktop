@@ -430,10 +430,10 @@ struct PlaygroundTabView: View {
                     } else {
                         Picker("参考音色", selection: $viewModel.playgroundSelectedVoiceId) {
                             ForEach(viewModel.voices) { voice in
-                                Text(voice.name).tag(voice.voiceId)
+                                Text("\(voice.name) (\(voice.clipCount) 条)").tag(voice.voiceId)
                             }
                         }
-                        .frame(maxWidth: 280)
+                        .frame(maxWidth: 300)
                     }
 
                     Spacer()
@@ -468,6 +468,24 @@ struct PlaygroundTabView: View {
                         Text("WAV \(HardwareAdvisor.formatBytes(UInt64(bytes)))")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
+                    }
+                    if let matchedClipId = viewModel.playgroundTTSMatchedClipId {
+                        let scoreSuffix = viewModel.playgroundTTSMatchedScore.map {
+                            String(format: " (匹配度 %.2f)", $0)
+                        } ?? ""
+                        StatusPill(label: "命中 \(matchedClipId)\(scoreSuffix)", color: .teal)
+                        let refPlayKey = "clip:\(matchedClipId)"
+                        let playingRef = viewModel.audioPreviewer.playingVoiceId == refPlayKey
+                        Button(playingRef ? "停止参考音" : "试听参考音") {
+                            Task {
+                                await viewModel.togglePlayVoiceClipSample(
+                                    voiceId: viewModel.playgroundSelectedVoiceId,
+                                    clipId: matchedClipId
+                                )
+                            }
+                        }
+                        .controlSize(.mini)
+                        .buttonStyle(.bordered)
                     }
                     Spacer()
 

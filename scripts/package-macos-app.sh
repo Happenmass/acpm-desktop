@@ -12,6 +12,7 @@ DMG_BG_PNG="$PACKAGING_DIR/dmg-background.png"
 REGISTRY_SRC="$ROOT_DIR/manifests/registry.example.json"
 INSTALL_UPDATE_SCRIPT="$ROOT_DIR/scripts/install-mac-update.sh"
 SKILL_SRC_DIR="$ROOT_DIR/skills/acpm-audio"
+SAM2_WORKER_SRC_DIR="$ROOT_DIR/workers/python-sam2"
 METALLIB_SRC="$ROOT_DIR/.cache/mlx-metallib/0.33.0/default.metallib"
 ORT_DYLIB_SRC="$ROOT_DIR/.cache/sherpa-onnx/v2.0.3/lib/libonnxruntime.dylib"
 VAD_ONNX_SRC="$ROOT_DIR/.cache/sherpa-onnx/models/speech-vad-pyannote/segmentation.onnx"
@@ -71,7 +72,7 @@ ACPMD_BIN="$ROOT_DIR/core/target/release/acpmd"
 WORKER_MLX_BIN="$MLX_BIN_DIR/acpm-worker-mlx"
 WORKER_SPEECH_BIN="$ROOT_DIR/core/target/release/acpm-worker-speech"
 
-for req_file in "$ACPM_CONSOLE_BIN" "$ACPMD_BIN" "$WORKER_MLX_BIN" "$WORKER_SPEECH_BIN" "$METALLIB_SRC" "$ORT_DYLIB_SRC" "$VAD_ONNX_SRC" "$REGISTRY_SRC" "$INSTALL_UPDATE_SCRIPT" "$SKILL_SRC_DIR/SKILL.md" "$SKILL_SRC_DIR/references/api-reference.md" "$SKILL_SRC_DIR/scripts/acpm_audio.py" "$INFO_PLIST" "$ENTITLEMENTS" "$APP_ICON_ICNS" "$DMG_BG_PNG"; do
+for req_file in "$ACPM_CONSOLE_BIN" "$ACPMD_BIN" "$WORKER_MLX_BIN" "$WORKER_SPEECH_BIN" "$METALLIB_SRC" "$ORT_DYLIB_SRC" "$VAD_ONNX_SRC" "$REGISTRY_SRC" "$INSTALL_UPDATE_SCRIPT" "$SKILL_SRC_DIR/SKILL.md" "$SKILL_SRC_DIR/references/api-reference.md" "$SKILL_SRC_DIR/scripts/acpm_audio.py" "$SAM2_WORKER_SRC_DIR/acpm_worker_sam2.py" "$SAM2_WORKER_SRC_DIR/requirements.txt" "$INFO_PLIST" "$ENTITLEMENTS" "$APP_ICON_ICNS" "$DMG_BG_PNG"; do
   if [[ ! -f "$req_file" ]]; then
     echo "[package-macos-app] Missing required artifact: $req_file" >&2
     exit 1
@@ -84,7 +85,8 @@ mkdir -p \
   "$APP_DIR/Contents/Helpers" \
   "$APP_DIR/Contents/Frameworks" \
   "$APP_DIR/Contents/Resources/models/speech-vad-pyannote" \
-  "$APP_DIR/Contents/Resources/skills/acpm-audio"
+  "$APP_DIR/Contents/Resources/skills/acpm-audio" \
+  "$APP_DIR/Contents/Resources/workers/sam2"
 
 cp -f "$INFO_PLIST" "$APP_DIR/Contents/Info.plist"
 if [[ -n "$BUNDLE_VERSION" ]]; then
@@ -112,12 +114,16 @@ rsync -a \
   --exclude='.*' \
   "$SKILL_SRC_DIR/" "$SKILL_DEST_DIR/"
 
+cp -f "$SAM2_WORKER_SRC_DIR/acpm_worker_sam2.py" "$APP_DIR/Contents/Resources/workers/sam2/acpm_worker_sam2.py"
+cp -f "$SAM2_WORKER_SRC_DIR/requirements.txt" "$APP_DIR/Contents/Resources/workers/sam2/requirements.txt"
+
 chmod 755 "$APP_DIR/Contents/MacOS/AcpmRuntime" \
           "$APP_DIR/Contents/Helpers/acpmd" \
           "$APP_DIR/Contents/Helpers/acpm-worker-mlx" \
           "$APP_DIR/Contents/Helpers/acpm-worker-speech" \
           "$APP_DIR/Contents/Frameworks/libonnxruntime.dylib" \
           "$APP_DIR/Contents/Resources/install-mac-update.sh" \
+          "$APP_DIR/Contents/Resources/workers/sam2/acpm_worker_sam2.py" \
           "$SKILL_DEST_DIR/scripts/acpm_audio.py"
 
 /usr/bin/python3 - "$SKILL_DEST_DIR" "$EFFECTIVE_APP_VERSION" <<'PY'

@@ -513,20 +513,94 @@ struct SettingsView: View {
                 }
             }
 
-            Section("引擎说明") {
-                LabeledContent("语音活动检测 (VAD)") {
-                    Text("Pyannote 3.0 CPU ONNX（随包内置）")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                LabeledContent("视频分镜检测") {
-                    Text("TransNetV2 CPU ONNX")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            Section("执行环境 (Runtimes)") {
+                if viewModel.runtimes.isEmpty {
+                    HStack {
+                        Text("暂无运行时状态，请先连接 AI 服务")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("刷新") {
+                            Task { await viewModel.refreshRuntimes() }
+                        }
+                        .controlSize(.small)
+                    }
+                } else {
+                    ForEach(viewModel.runtimes) { rt in
+                        let busy = viewModel.busyRuntimeIds.contains(rt.id)
+                        let installing = rt.setupPhase == .installing
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: AcpmTheme.Spacing.s) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(rt.displayName)
+                                        .font(.callout.weight(.medium))
+                                    Text(rt.id)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                StatusPill(
+                                    label: rt.ready ? "就绪" : (installing ? "安装中" : "未就绪"),
+                                    color: rt.ready ? .green : (installing ? .blue : .orange),
+                                    pulsing: installing
+                                )
+                            }
+
+                            if let exe = rt.executablePath {
+                                Text(RuntimeViewModel.abbreviateHomePath(exe))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            } else if let err = rt.error {
+                                Text(err)
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+
+                            HStack(spacing: AcpmTheme.Spacing.s) {
+                                if rt.canSetup {
+                                    Button("安装环境 (uv)") {
+                                        Task { await viewModel.setupRuntime(rt.id) }
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(busy || installing)
+                                }
+                                Button("绑定路径…") {
+                                    pickRuntimeExecutable(rt)
+                                }
+                                .controlSize(.small)
+                                .disabled(busy)
+                                if rt.executableOverride != nil {
+                                    Button("恢复自动") {
+                                        Task { _ = await viewModel.updateRuntimeExecutable(rt.id, path: nil) }
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(busy)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
                 }
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            if viewModel.runtimes.isEmpty {
+                Task { await viewModel.refreshRuntimes() }
+            }
+        }
+    }
+
+    private func pickRuntimeExecutable(_ runtime: RuntimeStatusInfo) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "选择 \(runtime.displayName) (\(runtime.id)) 的可执行文件或解释器路径"
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { _ = await viewModel.updateRuntimeExecutable(runtime.id, path: url.path) }
+        }
     }
 
     private var skillsTab: some View {

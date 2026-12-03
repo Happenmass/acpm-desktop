@@ -54,6 +54,9 @@ struct WorkerProtocolTests {
         )
         #expect(a == b)
         #expect(a != c)
+
+        let engine = MLXTTSEngine(modelId: "qwen3-tts-1.7b")
+        #expect(engine.maxVoiceCacheSlots == 64)
     }
 
     @Test func processMemoryReadsPositivePhysicalFootprint() {

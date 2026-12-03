@@ -125,11 +125,7 @@ struct ConsoleWindowView: View {
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             }
         case .voices:
-            ScrollView {
-                VoicesTabView(viewModel: viewModel)
-                    .padding(AcpmTheme.Spacing.xl)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-            }
+            VoicesTabView(viewModel: viewModel)
         }
     }
 
@@ -152,7 +148,8 @@ struct ConsoleWindowView: View {
             let running = viewModel.batches.filter { $0.status == .running || $0.status == .queued }.count
             return running > 0 ? "\(running) 个进行中批量任务" : "事件流实时监听中"
         case .voices:
-            return "\(viewModel.voices.count) 个参考音色"
+            let totalClips = viewModel.voices.reduce(0) { $0 + $1.clipCount }
+            return "\(viewModel.voices.count) 个音色 · \(totalClips) 条参考片段"
         }
     }
 

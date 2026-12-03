@@ -480,4 +480,137 @@ struct AcpmClientTests {
         let sentObj = try #require(JSONSerialization.jsonObject(with: sentData) as? [String: Any])
         #expect(sentObj["model"] as? String == "video-shot-transnetv2")
     }
+
+    @Test func managesMultiClipVoicesAndSpeechMatchMetadata() async throws {
+        final class MultiClipMockURLProtocol: URLProtocol, @unchecked Sendable {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let method = request.httpMethod ?? ""
+                let path = request.url?.path ?? ""
+                let (status, headers, json): (Int, [String: String], String) = switch (method, path) {
+                case ("GET", "/v1/audio/voices/v_1/clips"):
+                    (200, ["Content-Type": "application/json"], #"{"voice":{"voice_id":"v_1","name":"Narrator","reference_text":"hi","language":"zh","duration_ms":2000,"sha256":"abc","created_at":"2026-12-03T00:00:00Z","clip_count":2,"total_duration_ms":4500,"default_clip_id":"c_1","tags":["intro","forensic"]},"clips":[{"clip_id":"c_1","reference_text":"hi","tags":["intro"],"enabled":true,"is_default":true,"duration_ms":2000,"sha256":"abc","created_at":"2026-12-03T00:00:00Z"}]}"#)
+                case ("POST", "/v1/audio/voices/v_1/match"):
+                    (200, ["Content-Type": "application/json"], #"{"voice_id":"v_1","fallback_used":false,"candidates":[{"clip_id":"c_1","score":0.82,"lexical_score":0.85,"structure_score":0.7,"tag_bonus":0.05,"quality_bonus":0.02,"reference_text":"hi","tags":["intro"],"duration_ms":2000}]}"#)
+                case ("POST", "/v1/audio/voices/v_1/import"):
+                    (200, ["Content-Type": "application/json"], #"{"voice":{"voice_id":"v_1","name":"Narrator","reference_text":"hi","language":"zh","duration_ms":2000,"sha256":"abc","created_at":"2026-12-03T00:00:00Z","clip_count":3,"total_duration_ms":6500,"default_clip_id":"c_1","tags":["intro"]},"imported_count":1,"deduplicated_count":0,"failed_count":0,"imported_clip_ids":["c_2"],"errors":[]}"#)
+                case ("POST", "/v1/audio/speech"):
+                    (200, [
+                        "Content-Type": "audio/wav",
+                        "X-AI-Audio-Duration-Ms": "1500",
+                        "X-AI-Voice-Cache-Hit": "true",
+                        "X-AI-Matched-Clip-Id": "c_1",
+                        "X-AI-Matched-Score": "0.8200"
+                    ], "RIFFmockWAVE")
+                default:
+                    (404, ["Content-Type": "application/json"], "{}")
+                }
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: status,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: headers
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(json.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [MultiClipMockURLProtocol.self]
+        let client = AcpmClient(
+            baseURL: URL(string: "http://127.0.0.1:18790")!,
+            token: "tok",
+            caller: "swift-test",
+            session: URLSession(configuration: cfg)
+        )
+
+        let detail = try await client.listVoiceClips("v_1")
+        #expect(detail.voice.clipCount == 2)
+        #expect(detail.clips.first?.clipId == "c_1")
+
+        let matchResp = try await client.matchVoiceClips("v_1", VoiceMatchRequest(text: "测试", tags: ["intro"]))
+        #expect(matchResp.candidates.first?.clipId == "c_1")
+
+        let importResp = try await client.importVoiceClips("v_1", ImportVoiceClipsRequest(indexPath: "/tmp/index.json"))
+        #expect(importResp.importedCount == 1)
+
+        let speechResp = try await client.speechAudioWithMetadata(SpeechRequest(input: "你好", voice: "v_1"))
+        #expect(speechResp.matchedClipId == "c_1")
+        #expect(speechResp.matchedClipScore == 0.82)
+        #expect(speechResp.voiceCacheHit == true)
+        #expect(speechResp.durationMs == 1500)
+    }
+
+    @Test func segmentVideoAndRuntimeScanRoundtrip() async throws {
+        final class RuntimeMockURLProtocol: URLProtocol, @unchecked Sendable {
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let method = request.httpMethod ?? ""
+                let path = request.url?.path ?? ""
+                let (status, json): (Int, String) = switch (method, path) {
+                case ("GET", "/v1/system/runtimes"):
+                    (200, #"{"runtimes":[{"id":"python-torch","display_name":"PyTorch Worker","kind":"python_venv","ready":true,"managed":false,"can_setup":true,"executable_path":"/Users/u/uvenvs/torch/bin/python","managed_dir":"/tmp/venvs/python-torch","device":"mps","packages":{"torch":"2.9.0","transformers":"4.57.0"},"setup_phase":"idle"}]}"#)
+                case ("POST", "/v1/system/runtimes/python-torch/setup"):
+                    (202, #"{"id":"python-torch","display_name":"PyTorch Worker","kind":"python_venv","ready":false,"managed":false,"can_setup":true,"managed_dir":"/tmp/venvs/python-torch","packages":{},"setup_phase":"installing","setup_message":"installing"}"#)
+                case ("PATCH", "/v1/system/runtimes/python-torch"):
+                    (200, #"{"id":"python-torch","display_name":"PyTorch Worker","kind":"python_venv","ready":true,"managed":false,"can_setup":true,"executable_path":"/opt/torch/bin/python","executable_override":"/opt/torch/bin/python","packages":{},"setup_phase":"idle"}"#)
+                case ("POST", "/v1/models/scan"):
+                    (200, #"{"candidates":[{"model_id":"video-seg-sam2.1-large","display_name":"SAM 2.1 Hiera Large","capability":"segment","path":"/Users/u/.cache/huggingface/hub/models--facebook--sam2.1-hiera-large/snapshots/rev","source_label":"HuggingFace Cache","already_installed":false}],"bound_model_ids":["video-seg-sam2.1-large"]}"#)
+                case ("POST", "/v1/video/segments"):
+                    (200, #"{"model":"video-seg-sam2.1-large","device":"mps","fps":24.0,"mask_width":960,"mask_height":540,"jobs":[{"id":"j1","start_sec":0.0,"end_sec":1.0,"start_frame":0,"frame_count":24,"prompt_frame_offset":0,"output_path":"/tmp/m.npz","skipped":false,"cover_mean":0.18,"cover_min":0.12,"empty_frames":0,"decode_ms":410.0}]}"#)
+                default:
+                    (404, "{}")
+                }
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: status,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(json.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RuntimeMockURLProtocol.self]
+        let client = AcpmClient(
+            baseURL: URL(string: "http://127.0.0.1:18790")!,
+            token: "tok",
+            caller: "swift-test",
+            session: URLSession(configuration: cfg)
+        )
+
+        let runtimes = try await client.listRuntimes()
+        #expect(runtimes.first?.id == "python-torch")
+        #expect(runtimes.first?.ready == true)
+        #expect(runtimes.first?.device == "mps")
+
+        let setup = try await client.setupRuntime("python-torch")
+        #expect(setup.setupPhase == .installing)
+
+        let updated = try await client.updateRuntime("python-torch", update: UpdateRuntimeConfigRequest(executablePath: "/opt/torch/bin/python"))
+        #expect(updated.executableOverride == "/opt/torch/bin/python")
+
+        let scanned = try await client.scanModels(autoBind: true)
+        #expect(scanned.boundModelIds == ["video-seg-sam2.1-large"])
+
+        let seg = try await client.segmentVideo(VideoSegmentRequest(
+            filePath: "/tmp/clip.mp4",
+            jobs: [VideoSegmentJobInput(id: "j1", startSec: 0.0, endSec: 1.0, box: [0.1, 0.2, 0.5, 0.6], outputPath: "/tmp/m.npz")]
+        ))
+        #expect(seg.maskWidth == 960)
+        #expect(seg.jobs.first?.frameCount == 24)
+    }
 }

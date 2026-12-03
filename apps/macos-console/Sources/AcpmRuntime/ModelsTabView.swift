@@ -13,6 +13,7 @@ struct ModelsTabView: View {
         case tts = "TTS"
         case vad = "VAD"
         case shot = "SHOT"
+        case segment = "SEG"
 
         var id: String { rawValue }
     }
@@ -76,16 +77,11 @@ struct ModelsTabView: View {
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
                 Button {
-                    let found = viewModel.scanLocalModels()
-                    if found.isEmpty {
-                        viewModel.showToast("未扫描到新的预置缓存，可在右侧检查器手动绑定目录", kind: .info)
-                    } else {
-                        Task { _ = await viewModel.bindDetectedModels(found) }
-                    }
+                    Task { _ = await viewModel.scanLocalModels(autoBind: true) }
                 } label: {
                     Label("扫描本地模型", systemImage: "magnifyingglass")
                 }
-                .disabled(!viewModel.connected)
+                .disabled(!viewModel.connected || viewModel.isScanningModels)
                 .help("扫描 ~/.cache 与内置目录并自动绑定模型权重")
 
                 Button {
@@ -136,7 +132,7 @@ struct ModelsTabView: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(maxWidth: 380)
+            .frame(maxWidth: 440)
 
             Spacer()
 
@@ -164,6 +160,7 @@ struct ModelsTabView: View {
                 case .tts: return m.capability == "tts"
                 case .vad: return m.capability == "vad"
                 case .shot: return m.capability == "shot"
+                case .segment: return m.capability == "segment"
                 }
             }
             .filter { m in
@@ -503,21 +500,105 @@ private struct ModelInspectorView: View {
                     }
                 }
 
-                if model.installed,
-                   let modelsDir = viewModel.config?.modelsDir,
-                   let path = model.modelPath,
-                   path.hasPrefix(modelsDir)
-                {
-                    Button("删除本地权重…", role: .destructive) {
-                        onRequestDelete()
+                    if model.installed,
+                       let modelsDir = viewModel.config?.modelsDir,
+                       let path = model.modelPath,
+                       path.hasPrefix(modelsDir)
+                    {
+                        Button("删除本地权重…", role: .destructive) {
+                            onRequestDelete()
+                        }
+                        .disabled(isPending)
                     }
-                    .disabled(isPending)
+                }
+
+                if let rt = viewModel.runtime(for: model) {
+                    let isRuntimeBusy = viewModel.busyRuntimeIds.contains(rt.id)
+                    let isInstalling = rt.setupPhase == .installing
+                    Section("推理运行环境 (\(rt.id))") {
+                        LabeledContent("环境状态") {
+                            StatusPill(
+                                label: rt.ready ? "就绪" : (isInstalling ? "安装中" : "未就绪"),
+                                color: rt.ready ? .green : (isInstalling ? .blue : .orange),
+                                pulsing: isInstalling
+                            )
+                        }
+
+                        LabeledContent("引擎类型") {
+                            Text(rt.displayName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        if let dev = rt.device {
+                            let pkgText = rt.packages
+                                .sorted { $0.key < $1.key }
+                                .map { "\($0.key) \($0.value)" }
+                                .joined(separator: " · ")
+                            LabeledContent("设备 / 依赖") {
+                                Text(pkgText.isEmpty ? dev.uppercased() : "\(dev.uppercased()) · \(pkgText)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if let exe = rt.executablePath {
+                            Text(RuntimeViewModel.abbreviateHomePath(exe))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .help(exe)
+                        } else if let err = rt.error {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+
+                        if let msg = rt.setupMessage, isInstalling {
+                            Text(msg)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        HStack(spacing: AcpmTheme.Spacing.s) {
+                            if rt.canSetup {
+                                Button("一键安装托管环境 (uv)") {
+                                    Task { await viewModel.setupRuntime(rt.id) }
+                                }
+                                .disabled(isRuntimeBusy || isInstalling)
+                            }
+
+                            Button("绑定路径…") {
+                                pickRuntimeExecutable(rt)
+                            }
+                            .disabled(isRuntimeBusy)
+
+                            Button("刷新状态") {
+                                Task { await viewModel.refreshRuntimes() }
+                            }
+                            .disabled(isRuntimeBusy)
+                        }
+
+                        if rt.executableOverride != nil {
+                            Button("清除自定义路径，恢复自动发现") {
+                                Task { _ = await viewModel.updateRuntimeExecutable(rt.id, path: nil) }
+                            }
+                            .controlSize(.small)
+                            .disabled(isRuntimeBusy)
+                        }
+                    }
                 }
             }
-        }
-        .formStyle(.grouped)
-        .onAppear { syncFieldsFromModel() }
-        .onChange(of: model.id) { _, _ in syncFieldsFromModel() }
+            .formStyle(.grouped)
+            .onAppear {
+                syncFieldsFromModel()
+                if viewModel.runtimes.isEmpty {
+                    Task { await viewModel.refreshRuntimes() }
+                }
+            }
+            .onChange(of: model.id) { _, _ in
+                syncFieldsFromModel()
+            }
         .onChange(of: model.pinPolicy) { _, _ in syncFieldsFromModel() }
         .onChange(of: model.idleTimeoutSec) { _, _ in syncFieldsFromModel() }
         .onChange(of: model.selectedVariant) { _, _ in syncFieldsFromModel() }
@@ -575,6 +656,17 @@ private struct ModelInspectorView: View {
         panel.message = "选择 \(model.displayName) (\(model.id)) 的本地权重目录"
         if panel.runModal() == .OK, let url = panel.url {
             Task { _ = await viewModel.updateModelPath(model.id, path: url.path) }
+        }
+    }
+
+    private func pickRuntimeExecutable(_ runtime: RuntimeStatusInfo) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "选择 \(runtime.displayName) (\(runtime.id)) 的可执行文件或解释器路径"
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { _ = await viewModel.updateRuntimeExecutable(runtime.id, path: url.path) }
         }
     }
 }

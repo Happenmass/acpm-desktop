@@ -9,6 +9,7 @@ pub enum Capability {
     Tts,
     Vad,
     Shot,
+    Segment,
     Diarization,
 }
 
@@ -78,6 +79,39 @@ pub struct ModelFile {
     pub url: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightFormat {
+    Safetensors,
+    Onnx,
+    Gguf,
+    Custom,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<WeightFormat>,
+    #[serde(default)]
+    pub required_files: Vec<String>,
+    #[serde(default)]
+    pub any_of_files: Vec<String>,
+    #[serde(default)]
+    pub require_safetensors: bool,
+    #[serde(default)]
+    pub hf_keywords: Vec<String>,
+    #[serde(default)]
+    pub hf_exclude_keywords: Vec<String>,
+    #[serde(default)]
+    pub require_mlx_hint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_subpath: Option<String>,
+    #[serde(default)]
+    pub local_keywords: Vec<String>,
+    #[serde(default)]
+    pub local_exclude_keywords: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelVariant {
     pub variant_id: String,
@@ -86,10 +120,31 @@ pub struct ModelVariant {
     #[serde(default)]
     pub quant: Option<String>,
     pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight_spec: Option<WeightSpec>,
     pub compute_slot: ComputeSlot,
     pub footprint: ResourceVector,
     pub disk_mb: u64,
     pub files: Vec<ModelFile>,
+}
+
+impl ModelVariant {
+    pub fn effective_runtime_id(&self) -> &str {
+        if let Some(id) = self.runtime_id.as_deref() {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                return trimmed;
+            }
+        }
+        match self.engine.as_str() {
+            "mlx-swift" => "mlx-swift",
+            "sherpa-onnx" | "onnxruntime" => "onnx-cpu",
+            "pytorch-sam2" => "python-torch",
+            other => other,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

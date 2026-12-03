@@ -246,6 +246,21 @@ mod tests {
             .resolve_variant("video-shot-transnetv2", "windows-x64", None)
             .expect("shot variant resolves on windows");
         assert_eq!(shot_win.engine, "onnxruntime");
+
+        let (seg_entry, seg_mac) = registry
+            .resolve_variant("video-seg-sam2.1-large", "darwin-arm64", None)
+            .expect("sam2 segment variant resolves on mac");
+        assert_eq!(seg_entry.capability, acpm_protocol::Capability::Segment);
+        assert_eq!(seg_mac.engine, "pytorch-sam2");
+        assert_eq!(seg_mac.effective_runtime_id(), "python-torch");
+        assert!(seg_mac.weight_spec.is_some());
+        assert_eq!(seg_mac.footprint.unified_mb, 3400);
+
+        let (_, seg_win) = registry
+            .resolve_variant("video-seg-sam2.1-large", "windows-x64", None)
+            .expect("sam2 segment variant resolves on windows");
+        assert_eq!(seg_win.engine, "pytorch-sam2");
+        assert_eq!(seg_win.effective_runtime_id(), "python-torch");
     }
 
     #[test]

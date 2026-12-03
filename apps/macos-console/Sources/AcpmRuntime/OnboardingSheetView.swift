@@ -43,9 +43,11 @@ struct OnboardingSheetView: View {
         }
         .frame(width: 660, height: 520)
         .onAppear {
-            let detected = viewModel.scanLocalModels()
-            selectedModelIds = Set(detected.map(\.modelId))
             selectedTier = viewModel.config?.budgetTier ?? recommendedDaemonTier
+            Task {
+                let detected = await viewModel.scanLocalModels()
+                selectedModelIds = Set(detected.filter { !$0.alreadyInstalled }.map(\.modelId))
+            }
         }
     }
 
@@ -169,13 +171,16 @@ struct OnboardingSheetView: View {
                 }
                 Spacer()
                 Button {
-                    let rescanned = viewModel.scanLocalModels()
-                    selectedModelIds = Set(rescanned.map(\.modelId))
+                    Task {
+                        let rescanned = await viewModel.scanLocalModels()
+                        selectedModelIds = Set(rescanned.filter { !$0.alreadyInstalled }.map(\.modelId))
+                    }
                 } label: {
                     Label("重新扫描", systemImage: "magnifyingglass")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(viewModel.isScanningModels)
             }
 
             if viewModel.detectedLocalModels.isEmpty {
@@ -376,7 +381,7 @@ struct OnboardingSheetView: View {
         if panel.runModal() == .OK, let url = panel.url {
             Task {
                 _ = await viewModel.updateModelPath(modelId, path: url.path)
-                _ = viewModel.scanLocalModels()
+                _ = await viewModel.scanLocalModels()
             }
         }
     }

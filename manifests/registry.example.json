@@ -25,6 +25,18 @@
           "accelerator": "mlx",
           "quant": "4bit",
           "engine": "mlx-swift",
+          "runtime_id": "mlx-swift",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true,
+            "hf_keywords": ["yanmo-correct-4b-cot"],
+            "hf_exclude_keywords": ["9b"],
+            "require_mlx_hint": true,
+            "codex_subpath": "yanmo-polish",
+            "local_keywords": ["4b"],
+            "local_exclude_keywords": ["9b"]
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "unified_mb": 2950 },
           "disk_mb": 2480,
@@ -49,6 +61,18 @@
           "accelerator": "mlx",
           "quant": "8bit",
           "engine": "mlx-swift",
+          "runtime_id": "mlx-swift",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true,
+            "hf_keywords": ["yanmo-correct-4b-cot"],
+            "hf_exclude_keywords": ["9b"],
+            "require_mlx_hint": true,
+            "codex_subpath": "yanmo-polish",
+            "local_keywords": ["4b"],
+            "local_exclude_keywords": ["9b"]
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "unified_mb": 5265 },
           "disk_mb": 4282,
@@ -103,6 +127,11 @@
           "accelerator": "cuda",
           "quant": "q4_k_m",
           "engine": "cuda-llamacpp",
+          "runtime_id": "cuda-llamacpp",
+          "weight_spec": {
+            "format": "gguf",
+            "required_files": ["yanmo-correct-4b-cot-q4_k_m.gguf"]
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "system_ram_mb": 650, "gpu_vram_mb": { "0": 3100 } },
           "disk_mb": 2650,
@@ -141,6 +170,16 @@
           "accelerator": "mlx",
           "quant": "8bit",
           "engine": "mlx-swift",
+          "runtime_id": "mlx-swift",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true,
+            "hf_keywords": ["yanmo-correct-9b-cot"],
+            "require_mlx_hint": true,
+            "codex_subpath": "yanmo-polish",
+            "local_keywords": ["9b"]
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "unified_mb": 9500 },
           "disk_mb": 9100,
@@ -222,6 +261,15 @@
           "accelerator": "mlx",
           "quant": "4bit",
           "engine": "mlx-swift",
+          "runtime_id": "mlx-swift",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true,
+            "hf_keywords": ["qwen3-asr-0.6b"],
+            "require_mlx_hint": true,
+            "local_keywords": ["qwen3-asr-0.6b"]
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "unified_mb": 950 },
           "disk_mb": 620,
@@ -240,6 +288,12 @@
           "accelerator": "cuda",
           "quant": "fp16",
           "engine": "cuda-qwen-asr",
+          "runtime_id": "cuda-qwen-asr",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "system_ram_mb": 420, "gpu_vram_mb": { "0": 1550 } },
           "disk_mb": 1280,
@@ -279,6 +333,15 @@
           "accelerator": "mlx",
           "quant": "8bit",
           "engine": "mlx-swift",
+          "runtime_id": "mlx-swift",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true,
+            "hf_keywords": ["qwen3-asr-1.7b"],
+            "require_mlx_hint": true,
+            "local_keywords": ["qwen3-asr-1.7b"]
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "unified_mb": 2673 },
           "disk_mb": 1980,
@@ -297,6 +360,12 @@
           "accelerator": "cuda",
           "quant": "fp16",
           "engine": "cuda-qwen-asr",
+          "runtime_id": "cuda-qwen-asr",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "system_ram_mb": 560, "gpu_vram_mb": { "0": 3750 } },
           "disk_mb": 3500,
@@ -336,6 +405,14 @@
           "accelerator": "mlx",
           "quant": "8bit",
           "engine": "mlx-swift",
+          "runtime_id": "mlx-swift",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true,
+            "hf_keywords": ["qwen3-tts", "0.6b"],
+            "local_keywords": ["qwen3-tts", "0.6b"]
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "unified_mb": 1650 },
           "disk_mb": 1150,
@@ -354,6 +431,12 @@
           "accelerator": "cuda",
           "quant": "fp16",
           "engine": "cuda-qwen-tts",
+          "runtime_id": "cuda-qwen-tts",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "system_ram_mb": 480, "gpu_vram_mb": { "0": 1950 } },
           "disk_mb": 1450,
@@ -393,6 +476,14 @@
           "accelerator": "mlx",
           "quant": "8bit",
           "engine": "mlx-swift",
+          "runtime_id": "mlx-swift",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true,
+            "hf_keywords": ["qwen3-tts", "1.7b"],
+            "local_keywords": ["qwen3-tts", "1.7b"]
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "unified_mb": 3250 },
           "disk_mb": 2650,
@@ -411,6 +502,14 @@
           "accelerator": "mlx",
           "quant": "bf16",
           "engine": "mlx-swift",
+          "runtime_id": "mlx-swift",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true,
+            "hf_keywords": ["qwen3-tts", "1.7b"],
+            "local_keywords": ["qwen3-tts", "1.7b"]
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "unified_mb": 12509 },
           "disk_mb": 4334,
@@ -429,6 +528,12 @@
           "accelerator": "cuda",
           "quant": "fp16",
           "engine": "cuda-qwen-tts",
+          "runtime_id": "cuda-qwen-tts",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "require_safetensors": true
+          },
           "compute_slot": { "type": "gpu", "device_id": 0 },
           "footprint": { "system_ram_mb": 650, "gpu_vram_mb": { "0": 4100 } },
           "disk_mb": 3600,
@@ -468,6 +573,12 @@
           "accelerator": "cpu",
           "quant": "fp32",
           "engine": "sherpa-onnx",
+          "runtime_id": "onnx-cpu",
+          "weight_spec": {
+            "format": "onnx",
+            "any_of_files": ["segmentation.onnx", "model.onnx"],
+            "codex_subpath": "sherpa-onnx/sherpa-onnx-pyannote-segmentation-3-0"
+          },
           "compute_slot": { "type": "cpu" },
           "footprint": { "unified_mb": 140, "system_ram_mb": 140 },
           "disk_mb": 6,
@@ -507,6 +618,11 @@
           "accelerator": "cpu",
           "quant": "fp32",
           "engine": "sherpa-onnx",
+          "runtime_id": "onnx-cpu",
+          "weight_spec": {
+            "format": "onnx",
+            "required_files": ["segmentation.onnx", "embedding.onnx"]
+          },
           "compute_slot": { "type": "cpu" },
           "footprint": { "unified_mb": 280, "system_ram_mb": 280 },
           "disk_mb": 74,
@@ -551,6 +667,13 @@
           "accelerator": "cpu",
           "quant": "fp32",
           "engine": "onnxruntime",
+          "runtime_id": "onnx-cpu",
+          "weight_spec": {
+            "format": "onnx",
+            "any_of_files": ["transnetv2.onnx", "model.onnx"],
+            "hf_keywords": ["transnetv2"],
+            "codex_subpath": "transnetv2"
+          },
           "compute_slot": { "type": "cpu" },
           "footprint": { "unified_mb": 260, "system_ram_mb": 260 },
           "disk_mb": 30,
@@ -560,6 +683,128 @@
               "size": 31250929,
               "sha256": "c4d54a682bace32f25136ef83ca2c9d403e8f8193775efeb995172a0d95a8e0c",
               "url": "https://huggingface.co/elya5/transnetv2/resolve/main/transnetv2.onnx"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "video-seg-sam2.1-large",
+      "capability": "segment",
+      "display_name": "SAM 2.1 Hiera Large 视频分割",
+      "description": "Meta SAM 2.1 Hiera Large 视频目标跟踪与轮廓分割模型（PyTorch MPS/CUDA + HuggingFace Transformers），支持框与正负点提示双向逐帧传播生成掩膜。",
+      "features": {
+        "supports_cot": false,
+        "supports_prompt_cache": false,
+        "supports_voice_clone": false
+      },
+      "lifecycle": {
+        "default_priority": "batch",
+        "idle_timeout_sec": 180,
+        "pin_policy": "ephemeral",
+        "kv_cache_slots": 0,
+        "voice_cache_slots": 0
+      },
+      "variants": [
+        {
+          "variant_id": "darwin-arm64-mps-fp32",
+          "platform": "darwin-arm64",
+          "accelerator": "mps",
+          "quant": "fp32",
+          "engine": "pytorch-sam2",
+          "runtime_id": "python-torch",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "any_of_files": ["video_preprocessor_config.json", "preprocessor_config.json"],
+            "require_safetensors": true,
+            "hf_keywords": ["sam2.1", "large"],
+            "local_keywords": ["sam2.1", "large"]
+          },
+          "compute_slot": { "type": "gpu", "device_id": 0 },
+          "footprint": { "unified_mb": 3400 },
+          "disk_mb": 857,
+          "files": [
+            {
+              "path": "config.json",
+              "size": 5705,
+              "sha256": "00446988cf4d617118d2d347eabe2c46aebed744628facdd540508be30b69ec3",
+              "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/config.json"
+            },
+            {
+              "path": "preprocessor_config.json",
+              "size": 683,
+              "sha256": "6ebf229ee259368ce4a8d4f2fe893a72b053023710853e257253939e601f583d",
+              "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/preprocessor_config.json"
+            },
+            {
+              "path": "processor_config.json",
+              "size": 95,
+              "sha256": "f8a68e865cfad115c1c2763f3d93eca7b1c622da06da2a9273eb437fb2389b6d",
+              "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/processor_config.json"
+            },
+            {
+              "path": "video_preprocessor_config.json",
+              "size": 705,
+              "sha256": "9fccfe5f464ec38c2f236d0e6a68e95511c80c22132fc2fa4b9f7b65f24fad95",
+              "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/video_preprocessor_config.json"
+            },
+            {
+              "path": "model.safetensors",
+              "size": 897897416,
+              "sha256": "dc407dce21301fd94abb395c5099b4f2c455fdc8a8f261ac3d0ea6d4cd197230",
+              "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/model.safetensors"
+            }
+          ]
+        },
+        {
+          "variant_id": "windows-x64-cuda-fp32",
+          "platform": "windows-x64",
+          "accelerator": "cuda",
+          "quant": "fp32",
+          "engine": "pytorch-sam2",
+          "runtime_id": "python-torch",
+          "weight_spec": {
+            "format": "safetensors",
+            "required_files": ["config.json"],
+            "any_of_files": ["video_preprocessor_config.json", "preprocessor_config.json"],
+            "require_safetensors": true,
+            "hf_keywords": ["sam2.1", "large"],
+            "local_keywords": ["sam2.1", "large"]
+          },
+          "compute_slot": { "type": "gpu", "device_id": 0 },
+          "footprint": { "system_ram_mb": 900, "gpu_vram_mb": { "0": 3400 } },
+          "disk_mb": 857,
+          "files": [
+            {
+              "path": "config.json",
+              "size": 5705,
+              "sha256": "00446988cf4d617118d2d347eabe2c46aebed744628facdd540508be30b69ec3",
+              "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/config.json"
+            },
+            {
+              "path": "preprocessor_config.json",
+              "size": 683,
+              "sha256": "6ebf229ee259368ce4a8d4f2fe893a72b053023710853e257253939e601f583d",
+              "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/preprocessor_config.json"
+            },
+            {
+              "path": "processor_config.json",
+              "size": 95,
+              "sha256": "f8a68e865cfad115c1c2763f3d93eca7b1c622da06da2a9273eb437fb2389b6d",
+              "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/processor_config.json"
+            },
+            {
+              "path": "video_preprocessor_config.json",
+              "size": 705,
+              "sha256": "9fccfe5f464ec38c2f236d0e6a68e95511c80c22132fc2fa4b9f7b65f24fad95",
+              "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/video_preprocessor_config.json"
+            },
+            {
+              "path": "model.safetensors",
+              "size": 897897416,
+              "sha256": "dc407dce21301fd94abb395c5099b4f2c455fdc8a8f261ac3d0ea6d4cd197230",
+              "url": "https://huggingface.co/facebook/sam2.1-hiera-large/resolve/main/model.safetensors"
             }
           ]
         }

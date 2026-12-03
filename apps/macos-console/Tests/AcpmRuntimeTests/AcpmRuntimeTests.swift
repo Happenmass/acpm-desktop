@@ -206,19 +206,6 @@ struct AcpmRuntimeTests {
         #expect(ModelPathScanner.detectQuant(in: ttsDir) == "bf16")
         #expect(ModelPathScanner.isValidModelDirectory(hf4bSnap, capability: "llm"))
         #expect(ModelPathScanner.isValidModelDirectory(vadDir, capability: "vad"))
-
-        let detected = ModelPathScanner.scanDefaultLocations(
-            homeDirectory: root.resolvingSymlinksInPath(),
-            bundleResourcesURL: root.resolvingSymlinksInPath().appendingPathComponent("AppResources")
-        )
-        let byId = Dictionary(uniqueKeysWithValues: detected.map { ($0.modelId, $0) })
-        #expect(byId["yanmo-correct-4b-cot"]?.path == hf4bSnap.resolvingSymlinksInPath().path)
-        #expect(byId["yanmo-correct-4b-cot"]?.detectedQuant == "8bit")
-        #expect(byId["yanmo-correct-9b-cot"]?.path == hf9bSnap.resolvingSymlinksInPath().path)
-        #expect(byId["qwen3-asr-0.6b"]?.path == asrDir.resolvingSymlinksInPath().path)
-        #expect(byId["qwen3-tts-1.7b"]?.path == ttsDir.resolvingSymlinksInPath().path)
-        #expect(byId["speech-vad-pyannote"]?.path == vadDir.resolvingSymlinksInPath().path)
-        #expect(byId["speech-vad-pyannote"]?.sourceLabel.contains("内置") == true)
     }
 
     @Test func exportsRedactedDiagnosticsWithoutBearerTokenOrPayloads() throws {
@@ -584,5 +571,36 @@ struct AcpmRuntimeTests {
             #expect(st?.status == .synced)
             #expect(st?.installedVersion == "0.2.3")
         }
+    }
+
+    @Test @MainActor func viewModelHandlesMultiClipVoiceSelectionAndMatchState() async throws {
+        let vm = RuntimeViewModel()
+        let json = """
+        {
+          "voice_id": "v_multi1",
+          "name": "阳光播客男",
+          "reference_text": "大家好",
+          "language": "zh",
+          "duration_ms": 4000,
+          "sha256": "abc",
+          "created_at": "2026-12-03T00:00:00Z",
+          "clip_count": 194,
+          "total_duration_ms": 1450000,
+          "default_clip_id": "c_001",
+          "tags": ["intro", "forensic"]
+        }
+        """
+        let profile = try JSONDecoder().decode(VoiceProfile.self, from: Data(json.utf8))
+        #expect(profile.clipCount == 194)
+        #expect(profile.totalDurationMs == 1450000)
+        #expect(profile.tags == ["intro", "forensic"])
+
+        vm.voices = [profile]
+        await vm.selectVoice(nil)
+        #expect(vm.selectedVoiceId == nil)
+        #expect(vm.selectedVoiceClips.isEmpty)
+        vm.playgroundTTSMatchedClipId = "c_001"
+        vm.playgroundTTSMatchedScore = 0.875
+        #expect(vm.playgroundTTSMatchedClipId == "c_001")
     }
 }

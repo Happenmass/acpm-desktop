@@ -213,6 +213,13 @@ public final class AcpmClient: Sendable {
         _ payload: SpeechRequest,
         priority: Priority = .normal
     ) async throws -> Data {
+        try await speechAudioWithMetadata(payload, priority: priority).data
+    }
+
+    public func speechAudioWithMetadata(
+        _ payload: SpeechRequest,
+        priority: Priority = .normal
+    ) async throws -> SpeechAudioResponse {
         let req = SpeechRequest(
             model: payload.model,
             input: payload.input,
@@ -223,9 +230,31 @@ public final class AcpmClient: Sendable {
             xVectorOnlyMode: payload.xVectorOnlyMode,
             speed: payload.speed,
             responseFormat: payload.responseFormat,
-            outputPath: nil
+            outputPath: nil,
+            voiceClipId: payload.voiceClipId,
+            voiceTags: payload.voiceTags,
+            excludeClipIds: payload.excludeClipIds,
+            excludeSource: payload.excludeSource
         )
-        return try await sendRaw(method: "POST", path: "/v1/audio/speech", body: req, priority: priority)
+        let (data, http) = try await sendRawWithResponse(
+            method: "POST",
+            path: "/v1/audio/speech",
+            body: req,
+            priority: priority
+        )
+        let durationMs = http.value(forHTTPHeaderField: "X-AI-Audio-Duration-Ms").flatMap(Int64.init)
+        let decodeMs = http.value(forHTTPHeaderField: "X-AI-Timing-Decode-Ms").flatMap(Double.init)
+        let voiceCacheHit = http.value(forHTTPHeaderField: "X-AI-Voice-Cache-Hit").map { $0.lowercased() == "true" }
+        let matchedClipId = http.value(forHTTPHeaderField: "X-AI-Matched-Clip-Id")
+        let matchedClipScore = http.value(forHTTPHeaderField: "X-AI-Matched-Score").flatMap(Float.init)
+        return SpeechAudioResponse(
+            data: data,
+            durationMs: durationMs,
+            decodeMs: decodeMs,
+            voiceCacheHit: voiceCacheHit,
+            matchedClipId: matchedClipId,
+            matchedClipScore: matchedClipScore
+        )
     }
 
     public func vad(
@@ -240,6 +269,13 @@ public final class AcpmClient: Sendable {
         priority: Priority = .batch
     ) async throws -> ShotDetectionResponse {
         try await sendJSON(method: "POST", path: "/v1/video/shots", body: payload, priority: priority)
+    }
+
+    public func segmentVideo(
+        _ payload: VideoSegmentRequest,
+        priority: Priority = .batch
+    ) async throws -> VideoSegmentResponse {
+        try await sendJSON(method: "POST", path: "/v1/video/segments", body: payload, priority: priority)
     }
 
     public func listVoices() async throws -> [VoiceProfile] {
@@ -279,6 +315,88 @@ public final class AcpmClient: Sendable {
             method: "DELETE",
             path: "/v1/audio/voices/\(voiceId)",
             body: Optional<Int>.none,
+            priority: .normal
+        )
+    }
+
+    public func updateVoice(_ voiceId: String, _ payload: UpdateVoiceRequest) async throws -> VoiceProfile {
+        try await sendJSON(
+            method: "PATCH",
+            path: "/v1/audio/voices/\(voiceId)",
+            body: payload,
+            priority: .normal
+        )
+    }
+
+    public func listVoiceClips(_ voiceId: String) async throws -> VoiceDetailResponse {
+        try await sendJSON(
+            method: "GET",
+            path: "/v1/audio/voices/\(voiceId)/clips",
+            body: Optional<Int>.none,
+            priority: .normal
+        )
+    }
+
+    public func addVoiceClips(_ voiceId: String, _ payload: AddVoiceClipsRequest) async throws -> AddVoiceClipsResponse {
+        try await sendJSON(
+            method: "POST",
+            path: "/v1/audio/voices/\(voiceId)/clips",
+            body: payload,
+            priority: .normal
+        )
+    }
+
+    public func updateVoiceClip(
+        _ voiceId: String,
+        clipId: String,
+        _ payload: UpdateVoiceClipRequest
+    ) async throws -> VoiceClip {
+        try await sendJSON(
+            method: "PATCH",
+            path: "/v1/audio/voices/\(voiceId)/clips/\(clipId)",
+            body: payload,
+            priority: .normal
+        )
+    }
+
+    public func downloadVoiceClipSample(_ voiceId: String, clipId: String) async throws -> Data {
+        try await sendRaw(
+            method: "GET",
+            path: "/v1/audio/voices/\(voiceId)/clips/\(clipId)/sample",
+            body: Optional<Int>.none,
+            priority: .normal
+        )
+    }
+
+    public func deleteVoiceClip(_ voiceId: String, clipId: String) async throws -> VoiceProfile {
+        try await sendJSON(
+            method: "DELETE",
+            path: "/v1/audio/voices/\(voiceId)/clips/\(clipId)",
+            body: Optional<Int>.none,
+            priority: .normal
+        )
+    }
+
+    public func importVoiceClips(
+        _ voiceId: String,
+        _ payload: ImportVoiceClipsRequest
+    ) async throws -> ImportVoiceClipsResponse {
+        try await sendJSON(
+            method: "POST",
+            path: "/v1/audio/voices/\(voiceId)/import",
+            body: payload,
+            priority: .normal
+        )
+    }
+
+    public func matchVoiceClips(
+        _ voiceId: String,
+        _ payload: VoiceMatchRequest
+    ) async throws -> VoiceMatchResponse {
+        try await sendJSON(
+            method: "POST",
+            path: "/v1/audio/voices/\(voiceId)/match",
+            body: payload,
             priority: .normal
         )
     }
@@ -372,6 +490,52 @@ public final class AcpmClient: Sendable {
             method: "PATCH",
             path: "/v1/system/config",
             body: update,
+            priority: .normal
+        )
+    }
+
+    public func listRuntimes() async throws -> [RuntimeStatusInfo] {
+        let resp: RuntimesListResponse = try await sendJSON(
+            method: "GET",
+            path: "/v1/system/runtimes",
+            body: Optional<Int>.none,
+            priority: .normal
+        )
+        return resp.runtimes
+    }
+
+    public func getRuntime(_ id: String) async throws -> RuntimeStatusInfo {
+        try await sendJSON(
+            method: "GET",
+            path: "/v1/system/runtimes/\(id)",
+            body: Optional<Int>.none,
+            priority: .normal
+        )
+    }
+
+    public func updateRuntime(_ id: String, update: UpdateRuntimeConfigRequest) async throws -> RuntimeStatusInfo {
+        try await sendJSON(
+            method: "PATCH",
+            path: "/v1/system/runtimes/\(id)",
+            body: update,
+            priority: .normal
+        )
+    }
+
+    public func setupRuntime(_ id: String) async throws -> RuntimeStatusInfo {
+        try await sendJSON(
+            method: "POST",
+            path: "/v1/system/runtimes/\(id)/setup",
+            body: EmptyBody(),
+            priority: .normal
+        )
+    }
+
+    public func scanModels(autoBind: Bool = false) async throws -> ModelScanResponse {
+        try await sendJSON(
+            method: "POST",
+            path: "/v1/models/scan",
+            body: ModelScanRequest(autoBind: autoBind),
             priority: .normal
         )
     }
@@ -536,6 +700,22 @@ public final class AcpmClient: Sendable {
         priority: Priority,
         authenticated: Bool = true
     ) async throws -> Data {
+        try await sendRawWithResponse(
+            method: method,
+            path: path,
+            body: body,
+            priority: priority,
+            authenticated: authenticated
+        ).0
+    }
+
+    private func sendRawWithResponse<Req: Encodable>(
+        method: String,
+        path: String,
+        body: Req?,
+        priority: Priority,
+        authenticated: Bool = true
+    ) async throws -> (Data, HTTPURLResponse) {
         let request = try buildURLRequest(
             method: method,
             path: path,
@@ -554,7 +734,7 @@ public final class AcpmClient: Sendable {
             }
             throw URLError(.badServerResponse)
         }
-        return data
+        return (data, http)
     }
 
     private struct EmptyBody: Codable, Sendable {}

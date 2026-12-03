@@ -115,7 +115,8 @@ public final class RuntimeViewModel {
         }
     }
     public var showOnboardingSheet = false
-    public var detectedLocalModels: [DetectedLocalModel] = []
+    public var detectedLocalModels: [ModelScanCandidate] = []
+    public var isScanningModels = false
 
     public var connected = false
     public var isStartingDaemon = false
@@ -125,6 +126,8 @@ public final class RuntimeViewModel {
     public var batches: [SpeechBatchState] = []
     public var downloads: [String: ModelDownloadState] = [:]
     public var config: SystemConfigResponse?
+    public var runtimes: [RuntimeStatusInfo] = []
+    public var busyRuntimeIds: Set<String> = []
     public var recentFailures: [DiagnosticFailure] = []
     public var discovery: RuntimeDiscovery?
     public var memoryHistory: [MemorySample] = []
@@ -156,12 +159,21 @@ public final class RuntimeViewModel {
     public var playgroundAsrMs: Double?
     public var playgroundAudioLoading = false
 
+    // Voices (multi-clip management & matching)
+    public var selectedVoiceId: String?
+    public var selectedVoiceClips: [VoiceClip] = []
+    public var voiceDetailLoading = false
+    public var voiceMatchResult: VoiceMatchResponse?
+    public var voiceMatchLoading = false
+
     // Playground — TTS
     public var playgroundTTSText = "你好，这是本地苹果芯片人工智能运行时，正在演示实时音色克隆合成效果。"
     public var playgroundSelectedVoiceId = ""
     public var playgroundTTSLoading = false
     public var playgroundTTSLastDurationMs: Double?
     public var playgroundTTSLastBytes: Int?
+    public var playgroundTTSMatchedClipId: String?
+    public var playgroundTTSMatchedScore: Float?
 
     public let daemonSupervisor: DaemonSupervisor
     public let loginItem: LoginItemManager
@@ -394,6 +406,7 @@ public final class RuntimeViewModel {
             async let batchesTask = client.listSpeechBatches()
             async let downloadsTask = client.listDownloads()
             async let configTask = client.systemConfig()
+            async let runtimesTask = client.listRuntimes()
 
             let (
                 nextStatus,
@@ -403,6 +416,7 @@ public final class RuntimeViewModel {
                 nextBatches,
                 nextDownloads,
                 nextConfig,
+                nextRuntimes,
             ) = try await (
                 statusTask,
                 modelsTask,
@@ -410,7 +424,8 @@ public final class RuntimeViewModel {
                 voicesTask,
                 batchesTask,
                 downloadsTask,
-                configTask
+                configTask,
+                runtimesTask
             )
 
             self.discovery = disc
@@ -420,6 +435,7 @@ public final class RuntimeViewModel {
             self.voices = nextVoices
             self.batches = nextBatches
             self.config = nextConfig
+            self.runtimes = nextRuntimes
 
             if playgroundSelectedVoiceId.isEmpty, let firstVoice = nextVoices.first {
                 playgroundSelectedVoiceId = firstVoice.voiceId
@@ -427,6 +443,25 @@ public final class RuntimeViewModel {
                       !nextVoices.contains(where: { $0.voiceId == playgroundSelectedVoiceId })
             {
                 playgroundSelectedVoiceId = nextVoices.first?.voiceId ?? ""
+            }
+
+            let prevSelectedVoiceId = selectedVoiceId
+            if selectedVoiceId == nil, let firstVoice = nextVoices.first {
+                selectedVoiceId = firstVoice.voiceId
+            } else if let curId = selectedVoiceId,
+                      !nextVoices.contains(where: { $0.voiceId == curId })
+            {
+                selectedVoiceId = nextVoices.first?.voiceId
+                selectedVoiceClips = []
+                voiceMatchResult = nil
+            }
+            if selectedTab == .voices,
+               let activeVoiceId = selectedVoiceId,
+               activeVoiceId != prevSelectedVoiceId || selectedVoiceClips.isEmpty
+            {
+                Task { @MainActor [weak self] in
+                    await self?.loadVoiceClips(activeVoiceId)
+                }
             }
 
             var dlMap: [String: ModelDownloadState] = [:]
@@ -533,15 +568,41 @@ public final class RuntimeViewModel {
     }
 
     @discardableResult
-    public func scanLocalModels() -> [DetectedLocalModel] {
-        let found = ModelPathScanner.scanDefaultLocations()
-        detectedLocalModels = found
-        return found
+    public func scanLocalModels(autoBind: Bool = false) async -> [ModelScanCandidate] {
+        guard let client = makeClient() else {
+            if autoBind {
+                showToast("未连接到 acpmd，无法扫描本地模型", kind: .error)
+            }
+            return []
+        }
+        isScanningModels = true
+        defer { isScanningModels = false }
+        do {
+            let resp = try await client.scanModels(autoBind: autoBind)
+            detectedLocalModels = resp.candidates
+            if !resp.boundModelIds.isEmpty {
+                await refresh()
+                showToast("已扫描并绑定 \(resp.boundModelIds.count) 个本地模型", kind: .success)
+            } else if autoBind {
+                showToast(
+                    resp.candidates.isEmpty
+                        ? "未扫描到新的预置缓存，可在右侧检查器手动绑定目录"
+                        : "已发现的本地模型均已绑定",
+                    kind: .info
+                )
+            }
+            return resp.candidates
+        } catch {
+            if autoBind {
+                showToast(describeError(error), kind: .error)
+            }
+            return []
+        }
     }
 
     public func openOnboarding() {
-        _ = scanLocalModels()
         showOnboardingSheet = true
+        Task { _ = await scanLocalModels(autoBind: false) }
     }
 
     public func completeOnboarding(navigateToPlayground: Bool = true) {
@@ -565,7 +626,7 @@ public final class RuntimeViewModel {
     }
 
     @discardableResult
-    public func bindDetectedModels(_ items: [DetectedLocalModel], silent: Bool = false) async -> Int {
+    public func bindDetectedModels(_ items: [ModelScanCandidate], silent: Bool = false) async -> Int {
         guard let client = makeClient() else {
             showToast("未连接到 acpmd，无法绑定模型路径", kind: .error)
             return 0
@@ -722,6 +783,30 @@ public final class RuntimeViewModel {
         await refresh()
     }
 
+    public func selectVoice(_ voiceId: String?) async {
+        selectedVoiceId = voiceId
+        voiceMatchResult = nil
+        guard let voiceId else {
+            selectedVoiceClips = []
+            return
+        }
+        await loadVoiceClips(voiceId)
+    }
+
+    public func loadVoiceClips(_ voiceId: String) async {
+        guard let client = makeClient() else { return }
+        voiceDetailLoading = true
+        defer { voiceDetailLoading = false }
+        do {
+            let detail = try await client.listVoiceClips(voiceId)
+            if selectedVoiceId == voiceId {
+                selectedVoiceClips = detail.clips
+            }
+        } catch {
+            showToast(describeError(error), kind: .error)
+        }
+    }
+
     public func registerVoice(
         name: String,
         referenceAudio: String,
@@ -729,24 +814,219 @@ public final class RuntimeViewModel {
         language: String?,
         notes: String?
     ) async -> Bool {
+        let trimmedAudio = referenceAudio.trimmingCharacters(in: .whitespacesAndNewlines)
+        return await createVoice(
+            name: name,
+            filePaths: trimmedAudio.isEmpty ? [] : [trimmedAudio],
+            referenceText: referenceText,
+            language: language,
+            notes: notes,
+            tags: [],
+            trimSilence: false,
+            autoTranscribe: false
+        )
+    }
+
+    public func createVoice(
+        name: String,
+        filePaths: [String],
+        referenceText: String?,
+        language: String?,
+        notes: String?,
+        tags: [String],
+        trimSilence: Bool,
+        autoTranscribe: Bool
+    ) async -> Bool {
         guard let client = makeClient() else { return false }
         do {
+            let cleanedPaths = filePaths
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
             let profile = try await client.registerVoice(
                 CreateVoiceRequest(
                     name: name,
-                    referenceAudio: referenceAudio,
-                    referenceText: referenceText?.isEmpty == true ? nil : referenceText,
+                    referenceAudio: cleanedPaths.first,
+                    referenceText: cleanedPaths.count <= 1 && referenceText?.isEmpty == false ? referenceText : nil,
                     language: language?.isEmpty == true ? nil : language,
-                    notes: notes?.isEmpty == true ? nil : notes
+                    notes: notes?.isEmpty == true ? nil : notes,
+                    tags: tags,
+                    trimSilence: trimSilence,
+                    autoTranscribe: autoTranscribe
                 )
             )
+            if cleanedPaths.count > 1 {
+                let extraItems = cleanedPaths.dropFirst().map { path in
+                    AddVoiceClipItem(
+                        referenceAudio: path,
+                        tags: tags,
+                        trimSilence: trimSilence,
+                        autoTranscribe: autoTranscribe
+                    )
+                }
+                _ = try await client.addVoiceClips(profile.voiceId, AddVoiceClipsRequest(clips: extraItems))
+            }
             playgroundSelectedVoiceId = profile.voiceId
-            showToast("已注册音色：\(profile.name)", kind: .success)
+            selectedVoiceId = profile.voiceId
+            showToast("已创建音色：\(profile.name)", kind: .success)
             await refresh()
+            await loadVoiceClips(profile.voiceId)
             return true
         } catch {
             showToast(describeError(error), kind: .error)
             return false
+        }
+    }
+
+    public func updateVoice(
+        _ voiceId: String,
+        name: String,
+        language: String?,
+        notes: String?,
+        defaultClipId: String? = nil
+    ) async -> Bool {
+        guard let client = makeClient() else { return false }
+        do {
+            _ = try await client.updateVoice(
+                voiceId,
+                UpdateVoiceRequest(
+                    name: name,
+                    language: language,
+                    notes: notes,
+                    defaultClipId: defaultClipId
+                )
+            )
+            showToast("已更新音色信息", kind: .success)
+            await refresh()
+            if selectedVoiceId == voiceId {
+                await loadVoiceClips(voiceId)
+            }
+            return true
+        } catch {
+            showToast(describeError(error), kind: .error)
+            return false
+        }
+    }
+
+    public func addVoiceClips(
+        voiceId: String,
+        filePaths: [String],
+        referenceText: String? = nil,
+        tags: [String] = [],
+        style: String? = nil,
+        trimSilence: Bool = false,
+        autoTranscribe: Bool = false
+    ) async -> Bool {
+        let cleaned = filePaths
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleaned.isEmpty, let client = makeClient() else { return false }
+        do {
+            let items = cleaned.enumerated().map { idx, path in
+                AddVoiceClipItem(
+                    referenceAudio: path,
+                    referenceText: idx == 0 && referenceText?.isEmpty == false ? referenceText : nil,
+                    tags: tags,
+                    style: style?.isEmpty == true ? nil : style,
+                    trimSilence: trimSilence,
+                    autoTranscribe: autoTranscribe
+                )
+            }
+            let res = try await client.addVoiceClips(voiceId, AddVoiceClipsRequest(clips: items))
+            showToast(
+                "已添加 \(res.added.count) 条片段（去重跳过 \(res.deduplicated.count) 条，失败 \(res.errors.count) 条）",
+                kind: res.errors.isEmpty ? .success : .warning
+            )
+            await refresh()
+            await loadVoiceClips(voiceId)
+            return true
+        } catch {
+            showToast(describeError(error), kind: .error)
+            return false
+        }
+    }
+
+    public func importVoiceClips(
+        voiceId: String,
+        indexPath: String? = nil,
+        dirPath: String? = nil,
+        trimSilence: Bool = false,
+        autoTranscribe: Bool = false,
+        updateDuplicates: Bool = false
+    ) async -> Bool {
+        guard let client = makeClient() else { return false }
+        do {
+            let res = try await client.importVoiceClips(
+                voiceId,
+                ImportVoiceClipsRequest(
+                    indexPath: indexPath,
+                    dirPath: dirPath,
+                    trimSilence: trimSilence,
+                    autoTranscribe: autoTranscribe,
+                    updateIfDuplicate: updateDuplicates
+                )
+            )
+            showToast(
+                "导入完成：新增 \(res.importedCount) 条，去重 \(res.deduplicatedCount) 条，失败 \(res.failedCount) 条",
+                kind: res.failedCount == 0 ? .success : .warning
+            )
+            await refresh()
+            await loadVoiceClips(voiceId)
+            return true
+        } catch {
+            showToast(describeError(error), kind: .error)
+            return false
+        }
+    }
+
+    public func updateVoiceClip(
+        voiceId: String,
+        clipId: String,
+        referenceText: String? = nil,
+        matchText: String? = nil,
+        tags: [String]? = nil,
+        style: String? = nil,
+        notes: String? = nil,
+        enabled: Bool? = nil,
+        setDefault: Bool? = nil
+    ) async -> Bool {
+        guard let client = makeClient() else { return false }
+        do {
+            _ = try await client.updateVoiceClip(
+                voiceId,
+                clipId: clipId,
+                UpdateVoiceClipRequest(
+                    referenceText: referenceText,
+                    matchText: matchText,
+                    tags: tags,
+                    style: style,
+                    notes: notes,
+                    enabled: enabled,
+                    setDefault: setDefault
+                )
+            )
+            showToast("已更新片段 \(clipId)", kind: .success)
+            await refresh()
+            await loadVoiceClips(voiceId)
+            return true
+        } catch {
+            showToast(describeError(error), kind: .error)
+            return false
+        }
+    }
+
+    public func deleteVoiceClip(voiceId: String, clipId: String) async {
+        let key = "clip:\(clipId)"
+        if audioPreviewer.playingVoiceId == key {
+            audioPreviewer.stop()
+        }
+        guard let client = makeClient() else { return }
+        do {
+            _ = try await client.deleteVoiceClip(voiceId, clipId: clipId)
+            showToast("已删除片段 \(clipId)", kind: .info)
+            await refresh()
+            await loadVoiceClips(voiceId)
+        } catch {
+            showToast(describeError(error), kind: .error)
         }
     }
 
@@ -764,6 +1044,45 @@ public final class RuntimeViewModel {
         }
     }
 
+    public func togglePlayVoiceClipSample(voiceId: String, clipId: String) async {
+        let key = "clip:\(clipId)"
+        if audioPreviewer.playingVoiceId == key {
+            audioPreviewer.stop()
+            return
+        }
+        guard let client = makeClient() else { return }
+        do {
+            let wav = try await client.downloadVoiceClipSample(voiceId, clipId: clipId)
+            audioPreviewer.play(voiceId: key, wavData: wav)
+        } catch {
+            showToast(describeError(error), kind: .error)
+        }
+    }
+
+    public func previewVoiceMatch(
+        voiceId: String,
+        text: String,
+        tags: [String] = [],
+        topK: Int = 5
+    ) async {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            showToast("请输入待匹配文本", kind: .warning)
+            return
+        }
+        guard let client = makeClient() else { return }
+        voiceMatchLoading = true
+        defer { voiceMatchLoading = false }
+        do {
+            voiceMatchResult = try await client.matchVoiceClips(
+                voiceId,
+                VoiceMatchRequest(text: trimmed, tags: tags, topK: topK)
+            )
+        } catch {
+            showToast(describeError(error), kind: .error)
+        }
+    }
+
     public func stopAudioPlayback() {
         audioPreviewer.stop()
     }
@@ -775,6 +1094,11 @@ public final class RuntimeViewModel {
         guard let client = makeClient() else { return }
         do {
             try await client.deleteVoice(voiceId)
+            if selectedVoiceId == voiceId {
+                selectedVoiceId = nil
+                selectedVoiceClips = []
+                voiceMatchResult = nil
+            }
             showToast("已删除音色 \(voiceId)", kind: .info)
         } catch {
             showToast(describeError(error), kind: .error)
@@ -895,6 +1219,87 @@ public final class RuntimeViewModel {
         } catch {
             showToast(describeError(error), kind: .error)
             await refresh()
+            return false
+        }
+    }
+
+    public func runtime(for model: ModelStatusInfo) -> RuntimeStatusInfo? {
+        let rtId: String? = model.runtimeId ?? {
+            switch model.capability {
+            case "vad", "shot": return "onnx-cpu"
+            case "segment": return "python-torch"
+            case "llm", "asr", "tts": return "mlx-swift"
+            default: return nil
+            }
+        }()
+        guard let rtId else { return nil }
+        return runtimes.first { $0.id == rtId }
+    }
+
+    public func refreshRuntimes() async {
+        guard let client = makeClient() else { return }
+        do {
+            runtimes = try await client.listRuntimes()
+        } catch {
+            showToast(describeError(error), kind: .error)
+        }
+    }
+
+    private func upsertRuntime(_ st: RuntimeStatusInfo) {
+        if let idx = runtimes.firstIndex(where: { $0.id == st.id }) {
+            runtimes[idx] = st
+        } else {
+            runtimes.append(st)
+        }
+    }
+
+    public func setupRuntime(_ id: String) async {
+        guard let client = makeClient() else { return }
+        busyRuntimeIds.insert(id)
+        defer { busyRuntimeIds.remove(id) }
+        do {
+            var st = try await client.setupRuntime(id)
+            upsertRuntime(st)
+            showToast("已启动 \(st.displayName) 托管环境安装 (uv)", kind: .info)
+            for _ in 0..<180 {
+                if st.setupPhase != .installing {
+                    break
+                }
+                try? await Task.sleep(for: .seconds(2))
+                st = try await client.getRuntime(id)
+                upsertRuntime(st)
+            }
+            if st.ready {
+                showToast("\(st.displayName) 已就绪", kind: .success)
+            } else if let err = st.error, !err.isEmpty {
+                showToast(err, kind: .error)
+            }
+        } catch {
+            showToast(describeError(error), kind: .error)
+        }
+    }
+
+    @discardableResult
+    public func updateRuntimeExecutable(_ id: String, path: String?) async -> Bool {
+        guard let client = makeClient() else { return false }
+        busyRuntimeIds.insert(id)
+        defer { busyRuntimeIds.remove(id) }
+        do {
+            let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let req = trimmed.isEmpty
+                ? UpdateRuntimeConfigRequest(clearOverride: true)
+                : UpdateRuntimeConfigRequest(executablePath: trimmed)
+            let updated = try await client.updateRuntime(id, update: req)
+            upsertRuntime(updated)
+            showToast(
+                trimmed.isEmpty ? "已清除自定义路径，恢复自动发现" : "已绑定 \(id) 执行路径",
+                kind: trimmed.isEmpty ? .info : .success
+            )
+            await refresh()
+            return true
+        } catch {
+            showToast(describeError(error), kind: .error)
+            await refreshRuntimes()
             return false
         }
     }
@@ -1040,7 +1445,7 @@ public final class RuntimeViewModel {
         let ttsModelId = preferredInstalledTtsModel?.id ?? "qwen3-tts-1.7b"
         let start = CFAbsoluteTimeGetCurrent()
         do {
-            let wav = try await client.speechAudio(
+            let speechResp = try await client.speechAudioWithMetadata(
                 SpeechRequest(
                     model: ttsModelId,
                     input: trimmed,
@@ -1049,9 +1454,15 @@ public final class RuntimeViewModel {
                 priority: .normal
             )
             playgroundTTSLastDurationMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-            playgroundTTSLastBytes = wav.count
-            audioPreviewer.play(voiceId: "__playground__", wavData: wav)
-            showToast("音色合成完成（\(HardwareAdvisor.formatBytes(UInt64(wav.count)))），正在试听", kind: .success)
+            playgroundTTSLastBytes = speechResp.data.count
+            playgroundTTSMatchedClipId = speechResp.matchedClipId
+            playgroundTTSMatchedScore = speechResp.matchedClipScore
+            audioPreviewer.play(voiceId: "__playground__", wavData: speechResp.data)
+            let clipNotice = speechResp.matchedClipId.map { " · 命中 \($0)" } ?? ""
+            showToast(
+                "音色合成完成（\(HardwareAdvisor.formatBytes(UInt64(speechResp.data.count)))\(clipNotice)），正在试听",
+                kind: .success
+            )
             await refresh()
         } catch {
             showToast(describeError(error), kind: .error)

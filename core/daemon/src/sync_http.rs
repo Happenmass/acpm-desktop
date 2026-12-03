@@ -115,6 +115,7 @@ pub(crate) fn is_inference_path(path: &str) -> bool {
             | "/v1/models/prewarm"
             | "/v1/audio/vad"
             | "/v1/video/shots"
+            | "/v1/video/segments"
             | "/v1/audio/transcriptions"
             | "/v1/audio/transcriptions/stream/start"
             | "/v1/audio/transcriptions/stream/chunk"

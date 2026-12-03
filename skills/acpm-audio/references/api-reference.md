@@ -126,24 +126,36 @@ Register via JSON (local host path):
 ```
 
 Other routes:
-- `GET /v1/audio/voices` -> `{"voices": [VoiceProfile...]}`
+- `GET /v1/audio/voices` -> `{"voices": [VoiceProfile...]}` (with `clip_count`, `total_duration_ms`, `default_clip_id`, `tags`)
 - `GET /v1/audio/voices/:id` -> `VoiceProfile`
-- `GET /v1/audio/voices/:id/sample` -> `audio/wav` bytes
+- `PATCH /v1/audio/voices/:id` -> update `name`, `language`, `notes`, `default_clip_id`
+- `GET /v1/audio/voices/:id/sample` -> default clip `audio/wav` bytes
 - `DELETE /v1/audio/voices/:id` -> `204 No Content`
+- `GET /v1/audio/voices/:id/clips` -> `{"voice": VoiceProfile, "clips": [VoiceClip...]}`
+- `POST /v1/audio/voices/:id/clips` -> add 1+ clips via JSON (`clips: [...]`) or `multipart/form-data` (`audio` parts, `trim_silence`, `auto_transcribe`, `tags`, `style`)
+- `PATCH /v1/audio/voices/:id/clips/:clip_id` -> update `reference_text`, `match_text`, `tags`, `style`, `notes`, `enabled`, `set_default`
+- `GET /v1/audio/voices/:id/clips/:clip_id/sample` -> clip `audio/wav` bytes
+- `DELETE /v1/audio/voices/:id/clips/:clip_id` -> returns updated `VoiceProfile`
+- `POST /v1/audio/voices/:id/import` -> bulk import from `index_path` (`acpm_ref_lib/index.json`) or `dir_path` (with SHA-256 deduplication)
+- `POST /v1/audio/voices/:id/match` -> read-only Top-K content + structure match preview (`text`, `tags`, `style`, `exclude_clip_ids`, `exclude_source`, `top_k`)
 
 ### 3.4 Single Speech Synthesis: `POST /v1/audio/speech`
 
 Request JSON fields:
 - `model` (`string`, e.g. `"qwen3-tts-1.7b"`)
 - `input` (`string`)
-- `voice` (`string | null`, registered `voice_id`)
+- `voice` (`string | null`, registered `voice_id` — automatically matches best reference clip when multiple clips exist)
+- `voice_clip_id` (`string | null`, optional pinned clip ID inside `voice`)
+- `voice_tags` (`string[]`, optional preferred tags filter; falls back to full voice if empty)
+- `exclude_clip_ids` (`string[]`, optional clip IDs to skip for retry rotation)
+- `exclude_source` (`string | null`, optional source filter to exclude)
 - `instruct` (`string | null`)
 - `reference_audio` (`string | null`, daemon-local path for ad-hoc cloning)
 - `reference_text` (`string | null`, enables higher-fidelity ICL mode when non-empty)
 - `x_vector_only_mode` (`bool`, default `false`)
 - `speed` (`float | null`)
 - `response_format` (`"wav"`)
-- `output_path` (`string | null`; if set on same machine, writes file and returns JSON metadata instead of binary WAV)
+- `output_path` (`string | null`; if set on same machine, writes file and returns JSON metadata with `matched_clip_id` and `matched_clip_score` instead of binary WAV)
 
 Binary WAV response headers:
 - `Content-Type: audio/wav`
@@ -152,6 +164,8 @@ Binary WAV response headers:
 - `x-ai-timing-queue-ms`
 - `x-ai-timing-model-load-ms`
 - `x-ai-voice-cache-hit`: `"true"` | `"false"`
+- `x-ai-matched-clip-id`: matched `c_...` when using a registered voice
+- `x-ai-matched-score`: similarity score string when using a registered voice
 
 ### 3.5 Batch Dubbing: `/v1/audio/speech/batches`
 
@@ -210,6 +224,42 @@ Response:
   "review_weak_peaks": [],
   "x_acpm_timing": {"queue_ms": 0.1, "model_load_ms": 95.2, "decode_ms": 210.4}
 }
+```
+
+### 3.7 Video Object Segmentation (SAM 2.1) & Runtime / Scan Management: `POST /v1/video/segments`, `/v1/system/runtimes*`, `/v1/models/scan`
+
+Inspect or provision execution runtimes (`mlx-swift`, `onnx-cpu`, `python-torch`):
+- `GET /v1/system/runtimes` -> `{ "runtimes": [ { "id", "display_name", "kind", "ready", "managed", "can_setup", "executable_path", "executable_override", "managed_dir", "device", "packages", "setup_phase", "setup_message", "error" } ] }`
+- `GET /v1/system/runtimes/{id}` -> single `RuntimeStatusInfo`
+- `POST /v1/system/runtimes/{id}/setup` -> `202 Accepted` (for `python-torch`, provisions `<data_dir>/venvs/python-torch` via `uv`)
+- `PATCH /v1/system/runtimes/{id}` -> `{"executable_path": "/path/to/bin_or_python"}` or `{"clear_override": true}`
+- `POST /v1/models/scan` -> `{"auto_bind": false|true}` -> discovers cached weights across `<models_dir>`, `~/.cache/huggingface/hub`, and `~/.cache/codex/models`
+
+Run SAM 2.1 video tracking jobs (`POST /v1/video/segments`):
+```bash
+curl -sS -X POST http://127.0.0.1:18790/v1/video/segments \
+  -H "Authorization: Bearer $ACPM_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "video-seg-sam2.1-large",
+    "file_path": "/tmp/episode.mkv",
+    "crop": "1920:1080:0:0",
+    "fps": 23.976,
+    "mask_scale": 0.5,
+    "jobs": [
+      {
+        "id": "shot_01",
+        "start_sec": 12.4,
+        "end_sec": 15.8,
+        "prompt_sec": 13.0,
+        "box": [0.25, 0.30, 0.65, 0.80],
+        "positive_points": [[0.45, 0.55]],
+        "negative_points": [],
+        "output_path": "/tmp/shot_01.npz",
+        "skip_existing": true
+      }
+    ]
+  }'
 ```
 
 ---

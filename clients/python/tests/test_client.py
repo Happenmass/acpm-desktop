@@ -310,6 +310,92 @@ class AcpmClientTests(unittest.TestCase):
         self.assertEqual(calls[0][2]["threshold"], 0.45)
         self.assertTrue(calls[0][2]["include_predictions"])
 
+    def test_multi_clip_voice_management_and_matching(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def handler(req):
+            path = req.full_url.removeprefix("http://127.0.0.1:18790")
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            calls.append((req.get_method(), path, body))
+            if path == "/v1/audio/voices/v_1/clips" and req.get_method() == "GET":
+                return FakeResponse(json.dumps({"voice": {"voice_id": "v_1"}, "clips": [{"clip_id": "c_1"}]}).encode("utf-8"))
+            if path == "/v1/audio/voices/v_1/match":
+                return FakeResponse(json.dumps({"voice_id": "v_1", "fallback_used": False, "candidates": [{"clip_id": "c_1", "score": 0.91}]}).encode("utf-8"))
+            if path == "/v1/audio/voices/v_1/import":
+                return FakeResponse(json.dumps({"imported_count": 3, "deduplicated_count": 0, "failed_count": 0}).encode("utf-8"))
+            if path == "/v1/audio/voices/v_1/clips/c_1/sample":
+                return FakeResponse(b"RIFF....WAVEfmt ", content_type="audio/wav")
+            return FakeResponse(json.dumps({"voice_id": "v_1", "clip_count": 3}).encode("utf-8"))
+
+        opener = FakeOpener(handler)
+        client = AcpmClient("http://127.0.0.1:18790", "secret", opener=opener)
+
+        empty = client.register_voice("空音色", language="zh")
+        self.assertEqual(empty["voice_id"], "v_1")
+        self.assertIsNone(calls[0][2].get("reference_audio"))
+
+        client.update_voice("v_1", name="新名", default_clip_id="c_1")
+        detail = client.list_voice_clips("v_1")
+        self.assertEqual(detail["clips"][0]["clip_id"], "c_1")
+
+        client.add_voice_clips("v_1", [{"reference_audio": "/tmp/a.wav", "tags": ["intro"]}])
+        client.update_voice_clip("v_1", "c_1", reference_text="你好", set_default=True)
+        self.assertTrue(client.download_voice_clip_sample("v_1", "c_1").startswith(b"RIFF"))
+        imp = client.import_voice_clips("v_1", index_path="/tmp/index.json", trim_silence=True)
+        self.assertEqual(imp["imported_count"], 3)
+        matched = client.match_voice_clips("v_1", "你好", tags=["intro"], top_k=3)
+        self.assertEqual(matched["candidates"][0]["clip_id"], "c_1")
+        client.delete_voice_clip("v_1", "c_1")
+
+    def test_segment_video_and_runtime_scan_apis(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def handler(req):
+            path = req.full_url.removeprefix("http://127.0.0.1:18790")
+            body = json.loads(req.data.decode("utf-8")) if req.data else None
+            calls.append((req.get_method(), path, body))
+            if path == "/v1/system/runtimes":
+                return FakeResponse(json.dumps({"runtimes": [{"id": "python-torch", "ready": True, "device": "mps"}]}).encode("utf-8"))
+            if path == "/v1/system/runtimes/python-torch" and req.get_method() == "GET":
+                return FakeResponse(json.dumps({"id": "python-torch", "ready": True, "device": "mps"}).encode("utf-8"))
+            if path == "/v1/system/runtimes/python-torch" and req.get_method() == "PATCH":
+                return FakeResponse(json.dumps({"id": "python-torch", "ready": True, "executable_path": "/opt/torch/bin/python"}).encode("utf-8"))
+            if path == "/v1/system/runtimes/python-torch/setup":
+                return FakeResponse(json.dumps({"id": "python-torch", "ready": False, "setup_phase": "installing"}).encode("utf-8"))
+            if path == "/v1/models/scan":
+                return FakeResponse(json.dumps({"candidates": [{"model_id": "video-seg-sam2.1-large"}], "bound_model_ids": ["video-seg-sam2.1-large"]}).encode("utf-8"))
+            if path == "/v1/video/segments":
+                return FakeResponse(
+                    json.dumps(
+                        {
+                            "model": "video-seg-sam2.1-large",
+                            "device": "mps",
+                            "fps": 24.0,
+                            "mask_width": 960,
+                            "mask_height": 540,
+                            "jobs": [{"start_sec": 0.0, "end_sec": 1.0, "frame_count": 24, "cover_mean": 0.25}],
+                        }
+                    ).encode("utf-8")
+                )
+            return FakeResponse(b"{}")
+
+        client = AcpmClient("http://127.0.0.1:18790", "secret", opener=FakeOpener(handler))
+        self.assertEqual(client.list_runtimes()["runtimes"][0]["id"], "python-torch")
+        self.assertTrue(client.get_runtime("python-torch")["ready"])
+        self.assertEqual(client.setup_runtime("python-torch")["setup_phase"], "installing")
+        rt = client.update_runtime("python-torch", executable_path="/opt/torch/bin/python")
+        self.assertEqual(rt["executable_path"], "/opt/torch/bin/python")
+        scanned = client.scan_models(auto_bind=True)
+        self.assertEqual(scanned["bound_model_ids"], ["video-seg-sam2.1-large"])
+        seg = client.segment_video(
+            "/tmp/ep.mp4",
+            [{"start_sec": 0.0, "end_sec": 1.0, "box": [0.1, 0.1, 0.5, 0.5], "output_path": "/tmp/m.npz"}],
+            crop="1920:1080:0:0",
+        )
+        self.assertEqual(seg["device"], "mps")
+        self.assertEqual(calls[-1][0:2], ("POST", "/v1/video/segments"))
+        self.assertEqual(calls[-1][2]["model"], "video-seg-sam2.1-large")
+
 
 if __name__ == "__main__":
     unittest.main()

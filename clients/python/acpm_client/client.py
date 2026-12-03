@@ -183,12 +183,38 @@ class AcpmClient:
         budget_override_mb: int | None = None,
         clear_budget_override: bool = False,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"clear_budget_override": clear_budget_override}
+        payload: dict[str, Any] = {
+            "clear_budget_override": clear_budget_override,
+        }
         if budget_tier is not None:
             payload["budget_tier"] = budget_tier
         if budget_override_mb is not None:
             payload["budget_override_mb"] = budget_override_mb
         return self._request_json("PATCH", "/v1/system/config", payload=payload)
+
+    def list_runtimes(self) -> dict[str, Any]:
+        return self._request_json("GET", "/v1/system/runtimes")
+
+    def get_runtime(self, runtime_id: str) -> dict[str, Any]:
+        return self._request_json("GET", f"/v1/system/runtimes/{runtime_id}")
+
+    def update_runtime(
+        self,
+        runtime_id: str,
+        *,
+        executable_path: str | None = None,
+        clear_override: bool = False,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"clear_override": clear_override}
+        if executable_path is not None:
+            payload["executable_path"] = executable_path
+        return self._request_json("PATCH", f"/v1/system/runtimes/{runtime_id}", payload=payload)
+
+    def setup_runtime(self, runtime_id: str) -> dict[str, Any]:
+        return self._request_json("POST", f"/v1/system/runtimes/{runtime_id}/setup", payload={})
+
+    def scan_models(self, *, auto_bind: bool = False) -> dict[str, Any]:
+        return self._request_json("POST", "/v1/models/scan", payload={"auto_bind": auto_bind})
 
     def update_model_config(
         self,
@@ -294,6 +320,10 @@ class AcpmClient:
         speed: float = 1.0,
         response_format: str = "wav",
         output_path: str | None = None,
+        voice_clip_id: str | None = None,
+        voice_tags: list[str] | None = None,
+        exclude_clip_ids: list[str] | None = None,
+        exclude_source: str | None = None,
         priority: str = "batch",
     ) -> dict[str, Any] | bytes:
         payload: dict[str, Any] = {
@@ -313,6 +343,14 @@ class AcpmClient:
             payload["reference_text"] = reference_text
         if output_path is not None:
             payload["output_path"] = output_path
+        if voice_clip_id is not None:
+            payload["voice_clip_id"] = voice_clip_id
+        if voice_tags:
+            payload["voice_tags"] = list(voice_tags)
+        if exclude_clip_ids:
+            payload["exclude_clip_ids"] = list(exclude_clip_ids)
+        if exclude_source is not None:
+            payload["exclude_source"] = exclude_source
 
         raw, content_type = self._request_raw("POST", "/v1/audio/speech", payload=payload, priority=priority)
         if output_path is not None or "application/json" in content_type:
@@ -322,19 +360,42 @@ class AcpmClient:
     def register_voice(
         self,
         name: str,
-        reference_audio: str,
+        reference_audio: str | None = None,
         *,
         reference_text: str | None = None,
+        match_text: str | None = None,
         language: str | None = None,
         notes: str | None = None,
+        tags: list[str] | None = None,
+        style: str | None = None,
+        source: str | None = None,
+        quality_score: float | None = None,
+        trim_silence: bool = False,
+        auto_transcribe: bool = False,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"name": name, "reference_audio": reference_audio}
+        payload: dict[str, Any] = {
+            "name": name,
+            "trim_silence": trim_silence,
+            "auto_transcribe": auto_transcribe,
+        }
+        if reference_audio is not None:
+            payload["reference_audio"] = reference_audio
         if reference_text is not None:
             payload["reference_text"] = reference_text
+        if match_text is not None:
+            payload["match_text"] = match_text
         if language is not None:
             payload["language"] = language
         if notes is not None:
             payload["notes"] = notes
+        if tags:
+            payload["tags"] = list(tags)
+        if style is not None:
+            payload["style"] = style
+        if source is not None:
+            payload["source"] = source
+        if quality_score is not None:
+            payload["quality_score"] = quality_score
         return self._request_json("POST", "/v1/audio/voices", payload=payload)
 
     def list_voices(self) -> list[dict[str, Any]]:
@@ -343,12 +404,138 @@ class AcpmClient:
     def get_voice(self, voice_id: str) -> dict[str, Any]:
         return self._request_json("GET", f"/v1/audio/voices/{voice_id}")
 
+    def update_voice(
+        self,
+        voice_id: str,
+        *,
+        name: str | None = None,
+        language: str | None = None,
+        notes: str | None = None,
+        default_clip_id: str | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if name is not None:
+            payload["name"] = name
+        if language is not None:
+            payload["language"] = language
+        if notes is not None:
+            payload["notes"] = notes
+        if default_clip_id is not None:
+            payload["default_clip_id"] = default_clip_id
+        return self._request_json("PATCH", f"/v1/audio/voices/{voice_id}", payload=payload)
+
     def download_voice_sample(self, voice_id: str) -> bytes:
         raw, _ = self._request_raw("GET", f"/v1/audio/voices/{voice_id}/sample")
         return raw
 
     def delete_voice(self, voice_id: str) -> None:
         self._request_raw("DELETE", f"/v1/audio/voices/{voice_id}")
+
+    def list_voice_clips(self, voice_id: str) -> dict[str, Any]:
+        return self._request_json("GET", f"/v1/audio/voices/{voice_id}/clips")
+
+    def add_voice_clips(
+        self,
+        voice_id: str,
+        clips: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        return self._request_json(
+            "POST", f"/v1/audio/voices/{voice_id}/clips", payload={"clips": clips}
+        )
+
+    def update_voice_clip(
+        self,
+        voice_id: str,
+        clip_id: str,
+        *,
+        reference_text: str | None = None,
+        match_text: str | None = None,
+        tags: list[str] | None = None,
+        style: str | None = None,
+        source: str | None = None,
+        notes: str | None = None,
+        quality_score: float | None = None,
+        enabled: bool | None = None,
+        set_default: bool | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {}
+        if reference_text is not None:
+            payload["reference_text"] = reference_text
+        if match_text is not None:
+            payload["match_text"] = match_text
+        if tags is not None:
+            payload["tags"] = list(tags)
+        if style is not None:
+            payload["style"] = style
+        if source is not None:
+            payload["source"] = source
+        if notes is not None:
+            payload["notes"] = notes
+        if quality_score is not None:
+            payload["quality_score"] = quality_score
+        if enabled is not None:
+            payload["enabled"] = enabled
+        if set_default is not None:
+            payload["set_default"] = set_default
+        return self._request_json(
+            "PATCH", f"/v1/audio/voices/{voice_id}/clips/{clip_id}", payload=payload
+        )
+
+    def download_voice_clip_sample(self, voice_id: str, clip_id: str) -> bytes:
+        raw, _ = self._request_raw("GET", f"/v1/audio/voices/{voice_id}/clips/{clip_id}/sample")
+        return raw
+
+    def delete_voice_clip(self, voice_id: str, clip_id: str) -> dict[str, Any]:
+        return self._request_json("DELETE", f"/v1/audio/voices/{voice_id}/clips/{clip_id}")
+
+    def import_voice_clips(
+        self,
+        voice_id: str,
+        *,
+        index_path: str | None = None,
+        dir_path: str | None = None,
+        base_dir: str | None = None,
+        trim_silence: bool = False,
+        auto_transcribe: bool = False,
+        update_if_duplicate: bool = False,
+        default_tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "trim_silence": trim_silence,
+            "auto_transcribe": auto_transcribe,
+            "update_if_duplicate": update_if_duplicate,
+        }
+        if index_path is not None:
+            payload["index_path"] = index_path
+        if dir_path is not None:
+            payload["dir_path"] = dir_path
+        if base_dir is not None:
+            payload["base_dir"] = base_dir
+        if default_tags:
+            payload["default_tags"] = list(default_tags)
+        return self._request_json("POST", f"/v1/audio/voices/{voice_id}/import", payload=payload)
+
+    def match_voice_clips(
+        self,
+        voice_id: str,
+        text: str,
+        *,
+        tags: list[str] | None = None,
+        style: str | None = None,
+        exclude_clip_ids: list[str] | None = None,
+        exclude_source: str | None = None,
+        top_k: int = 5,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"text": text, "top_k": top_k}
+        if tags:
+            payload["tags"] = list(tags)
+        if style is not None:
+            payload["style"] = style
+        if exclude_clip_ids:
+            payload["exclude_clip_ids"] = list(exclude_clip_ids)
+        if exclude_source is not None:
+            payload["exclude_source"] = exclude_source
+        return self._request_json("POST", f"/v1/audio/voices/{voice_id}/match", payload=payload)
 
     def create_speech_batch(
         self,
@@ -362,6 +549,10 @@ class AcpmClient:
         reference_text: str | None = None,
         x_vector_only_mode: bool = False,
         speed: float | None = None,
+        voice_clip_id: str | None = None,
+        voice_tags: list[str] | None = None,
+        exclude_clip_ids: list[str] | None = None,
+        exclude_source: str | None = None,
         priority: str = "batch",
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -380,6 +571,14 @@ class AcpmClient:
             payload["reference_text"] = reference_text
         if speed is not None:
             payload["speed"] = speed
+        if voice_clip_id is not None:
+            payload["voice_clip_id"] = voice_clip_id
+        if voice_tags:
+            payload["voice_tags"] = list(voice_tags)
+        if exclude_clip_ids:
+            payload["exclude_clip_ids"] = list(exclude_clip_ids)
+        if exclude_source is not None:
+            payload["exclude_source"] = exclude_source
         return self._request_json(
             "POST", "/v1/audio/speech/batches", payload=payload, priority=priority
         )
@@ -443,6 +642,29 @@ class AcpmClient:
             "include_predictions": include_predictions,
         }
         return self._request_json("POST", "/v1/video/shots", payload=payload, priority=priority)
+
+    def segment_video(
+        self,
+        file_path: str,
+        jobs: list[dict[str, Any]],
+        *,
+        model: str = "video-seg-sam2.1-large",
+        crop: str | None = None,
+        fps: float | None = None,
+        mask_scale: float = 0.5,
+        priority: str = "batch",
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "file_path": file_path,
+            "mask_scale": mask_scale,
+            "jobs": jobs,
+        }
+        if crop is not None:
+            payload["crop"] = crop
+        if fps is not None:
+            payload["fps"] = fps
+        return self._request_json("POST", "/v1/video/segments", payload=payload, priority=priority)
 
     def diarize(
         self,

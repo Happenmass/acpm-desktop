@@ -187,30 +187,37 @@
 ```
 
 - **音色解析优先级**：
-  1. 若传入 `reference_audio`（本地文件路径，或通过 `multipart/form-data` 上传）：本次直接用于克隆；TTS Worker 以 `sha256(model + ref_audio_bytes + reference_text + x_vector_only_mode)` 为键**在内存缓存已提取的声学 Prompt 特征**，后续循环请求无需重算参考音频编码。
-  2. 否则若 `voice` 匹配 `/v1/audio/voices` 中已注册的 `voice_id`，`acpmd` 自动解析其关联 `ref.wav` 与 `ref_text`。
+  1. 若传入 `reference_audio`（本地文件路径，或通过 `multipart/form-data` 上传）：本次直接用于克隆；TTS Worker 以 `sha256(model + ref_audio_bytes + reference_text + x_vector_only_mode)` 为键**在内存缓存（上限 64 槽位）已提取的声学 Prompt 特征**，后续循环请求无需重算参考音频编码。
+  2. 否则若 `voice` 匹配 `/v1/audio/voices` 中已注册的 `voice_id`：
+     - 若传入 `voice_clip_id`，则直接使用该指定片段；
+     - 否则若该音色仅 1 条启用片段，直接使用该片段；
+     - 否则基于纯 Rust 字符/词 n-gram TF-IDF + 句长/标点结构相似度（支持可选 `voice_tags`、`exclude_clip_ids`、`exclude_source`；过滤为空时自动回退全库）从该音色的多条参考片段中自动挑选内容最相近的参考音频与 `reference_text`。
   3. 否则将 `voice` 作为模型内置说话人名（如 `"Vivian"`、`"Serena"`）透传。
 - **返回形式**：
-  - 未传 `output_path`：直接返回 `audio/wav`（或 `pcm`）二进制流，响应头带 `X-AI-Audio-Duration-Ms` 与 `X-AI-Timing-Decode-Ms`。
+  - 未传 `output_path`：直接返回 `audio/wav`（或 `pcm`）二进制流，响应头带 `X-AI-Audio-Duration-Ms`、`X-AI-Timing-Decode-Ms`、`X-AI-Voice-Cache-Hit`，命中多片段音色库时附带 `X-AI-Matched-Clip-Id` 与 `X-AI-Matched-Score`。
   - 传入 `output_path`：`acpmd` 校验路径可写并原子落盘，返回 `application/json` 元数据：
-    `{"output_path": "...", "bytes": 240044, "sample_rate": 24000, "duration_ms": 5000, "voice_cache_hit": true, "x_acpm_timing": {...}}`。
+    `{"output_path": "...", "bytes": 240044, "sample_rate": 24000, "duration_ms": 5000, "voice_cache_hit": true, "matched_clip_id": "c_...", "matched_clip_score": 0.82, "x_acpm_timing": {...}}`。
 
 ---
 
-### 3.4 命名参考音色库：`/v1/audio/voices`
+### 3.4 多条参考音频音色库与内容匹配：`/v1/audio/voices`
 
-供视频制作工作流和控制台管理持久化克隆音色：
-- `POST /v1/audio/voices`（`multipart/form-data` 或 JSON `reference_audio` 路径）：传入 `name`、`reference_audio`、`reference_text`（可选）、`language`（可选）、`notes`，返回 `{"voice_id": "voice_8f31a...", "name": "...", "duration_ms": 5200, "sha256": "...", "created_at": "..."}`。
-- `GET /v1/audio/voices`：列出所有已注册音色。
-- `GET /v1/audio/voices/{voice_id}` / `GET /v1/audio/voices/{voice_id}/sample`：获取元信息或试听参考音频。
-- `DELETE /v1/audio/voices/{voice_id}`：删除音色及相关引用缓存。
+供视频制作工作流和控制台管理持久化多片段克隆音色（兼容旧版单条 `ref.wav` 自动无损迁移）：
+- `POST /v1/audio/voices`（`multipart/form-data` 或 JSON）：创建音色（支持不传音频先建空音色，或随传 1 条及以上初始音频；支持 `trim_silence`、可选 `auto_transcribe`、`tags`、`style`）。
+- `GET /v1/audio/voices`：列出所有已注册音色（包含 `clip_count`、`total_duration_ms`、`default_clip_id`、`tags`）。
+- `GET /v1/audio/voices/{voice_id}` / `PATCH /v1/audio/voices/{voice_id}` / `GET /v1/audio/voices/{voice_id}/sample` / `DELETE /v1/audio/voices/{voice_id}`：查询、编辑（名称/语言/备注/默认片段）、试听默认片段或删除整组音色。
+- `GET /v1/audio/voices/{voice_id}/clips`：获取音色元信息与全部参考片段列表 `VoiceClip`。
+- `POST /v1/audio/voices/{voice_id}/clips`：向音色追加单条或多条参考音频（支持同音色内按 WAV `sha256` 自动去重、`trim_silence`、`auto_transcribe`）。
+- `PATCH /v1/audio/voices/{voice_id}/clips/{clip_id}` / `GET .../sample` / `DELETE .../clips/{clip_id}`：原地编辑参考文本/标签/风格/启用状态/默认标记、试听或删除单条片段。
+- `POST /v1/audio/voices/{voice_id}/import`：从已有 `index.json`（兼容 `acpm_ref_lib/index.json`）或音频目录批量导入参考片段。
+- `POST /v1/audio/voices/{voice_id}/match`：只读试匹配接口，输入待合成 `text` 与可选过滤条件，返回 Top-K 匹配片段及分项得分。
 
 ---
 
-### 3.5 通用批量 TTS 作业（Phase 2 可选编排）：`/v1/audio/speech/batches`
+### 3.5 通用批量 TTS 作业：`/v1/audio/speech/batches`
 
 供希望将几十/上百句配音进度在菜单栏统一展示与控制的调用方使用（调度层依然按单句释放 GPU 槽以保证言墨输入法抢占）：
-- `POST /v1/audio/speech/batches`：提交 `model`、`voice`/`reference_audio`、`reference_text`、`output_dir` 与 `items: [{id, text, output_file, instruct?}]`，返回 `batch_id`。
+- `POST /v1/audio/speech/batches`：提交 `model`、`voice`/`reference_audio`、`reference_text`、`output_dir` 与 `items: [{id, text, output_file, instruct?, voice_clip_id?, voice_tags?}]`；多片段音色会自动按每句文本独立匹配参考片段，并按 `matched_clip_id` 分组调度以最大化 Worker 条件缓存命中（`items` 返回保持原始提交顺序并记录 `matched_clip_id`）。
 - `GET /v1/audio/speech/batches/{id}` & `GET /v1/audio/speech/batches/{id}/events`（SSE）：查询或订阅逐句完成状态（`completed / total`、失败项及原因）。
 - `POST /v1/audio/speech/batches/{id}/pause | resume | cancel`。
 

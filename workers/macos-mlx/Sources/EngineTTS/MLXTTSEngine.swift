@@ -8,20 +8,20 @@ import WorkerCore
 private struct CachedVoiceConditioning {
     let key: VoicePromptCacheKey
     let language: String
-    let refAudio: MaterializedArray
+    let refAudio: MaterializedArray?
     let conditioning: Qwen3TTSModel.Qwen3TTSReferenceConditioning?
 }
 
 /// MLX-Audio-Swift Qwen3-TTS engine with SHA-256 keyed LRU reference voice conditioning cache.
 public actor MLXTTSEngine: TTSEngine {
     public nonisolated let modelId: String
+    public nonisolated let maxVoiceCacheSlots: Int
     private var model: Qwen3TTSModel?
     private var loadedDirectory: URL?
     private var voiceCache: [String: CachedVoiceConditioning] = [:]
     private var voiceLRU: [String] = []
-    private let maxVoiceCacheSlots: Int
 
-    public init(modelId: String, maxVoiceCacheSlots: Int = 8) {
+    public init(modelId: String, maxVoiceCacheSlots: Int = 64) {
         self.modelId = modelId
         self.maxVoiceCacheSlots = max(1, maxVoiceCacheSlots)
     }
@@ -99,11 +99,18 @@ public actor MLXTTSEngine: TTSEngine {
                         decodeMs: decodeMs
                     )
                 } else {
+                    let refAudioToUse: MaterializedArray
+                    if let cachedAudio = cached.refAudio {
+                        refAudioToUse = cachedAudio
+                    } else {
+                        let (_, reloaded) = try loadAudioArray(from: refURL, sampleRate: model.sampleRate)
+                        refAudioToUse = reloaded
+                    }
                     let decodeStart = DispatchTime.now().uptimeNanoseconds
                     audioOutput = try await model.generate(
                         text: request.text,
                         voice: request.voice ?? request.instruct,
-                        refAudio: cached.refAudio,
+                        refAudio: refAudioToUse,
                         refText: request.referenceText,
                         language: request.language,
                         generationParameters: params
@@ -138,7 +145,7 @@ public actor MLXTTSEngine: TTSEngine {
                     entry: CachedVoiceConditioning(
                         key: baseKey,
                         language: resolvedLanguage,
-                        refAudio: refAudio,
+                        refAudio: conditioning == nil ? refAudio : nil,
                         conditioning: conditioning
                     )
                 )

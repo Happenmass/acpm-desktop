@@ -257,6 +257,10 @@ public struct SpeechRequest: Codable, Sendable {
     public let speed: Float?
     public let responseFormat: String
     public let outputPath: String?
+    public let voiceClipId: String?
+    public let voiceTags: [String]
+    public let excludeClipIds: [String]
+    public let excludeSource: String?
 
     enum CodingKeys: String, CodingKey {
         case model
@@ -269,6 +273,10 @@ public struct SpeechRequest: Codable, Sendable {
         case speed
         case responseFormat = "response_format"
         case outputPath = "output_path"
+        case voiceClipId = "voice_clip_id"
+        case voiceTags = "voice_tags"
+        case excludeClipIds = "exclude_clip_ids"
+        case excludeSource = "exclude_source"
     }
 
     public init(
@@ -281,7 +289,11 @@ public struct SpeechRequest: Codable, Sendable {
         xVectorOnlyMode: Bool = false,
         speed: Float? = 1.0,
         responseFormat: String = "wav",
-        outputPath: String? = nil
+        outputPath: String? = nil,
+        voiceClipId: String? = nil,
+        voiceTags: [String] = [],
+        excludeClipIds: [String] = [],
+        excludeSource: String? = nil
     ) {
         self.model = model
         self.input = input
@@ -293,6 +305,35 @@ public struct SpeechRequest: Codable, Sendable {
         self.speed = speed
         self.responseFormat = responseFormat
         self.outputPath = outputPath
+        self.voiceClipId = voiceClipId
+        self.voiceTags = voiceTags
+        self.excludeClipIds = excludeClipIds
+        self.excludeSource = excludeSource
+    }
+}
+
+public struct SpeechAudioResponse: Sendable, Equatable {
+    public let data: Data
+    public let durationMs: Int64?
+    public let decodeMs: Double?
+    public let voiceCacheHit: Bool?
+    public let matchedClipId: String?
+    public let matchedClipScore: Float?
+
+    public init(
+        data: Data,
+        durationMs: Int64? = nil,
+        decodeMs: Double? = nil,
+        voiceCacheHit: Bool? = nil,
+        matchedClipId: String? = nil,
+        matchedClipScore: Float? = nil
+    ) {
+        self.data = data
+        self.durationMs = durationMs
+        self.decodeMs = decodeMs
+        self.voiceCacheHit = voiceCacheHit
+        self.matchedClipId = matchedClipId
+        self.matchedClipScore = matchedClipScore
     }
 }
 
@@ -302,6 +343,8 @@ public struct SpeechFileResponse: Codable, Sendable, Equatable {
     public let sampleRate: Int
     public let durationMs: Int64
     public let voiceCacheHit: Bool
+    public let matchedClipId: String?
+    public let matchedClipScore: Float?
     public let xAcpmTiming: TimingMetrics?
 
     enum CodingKeys: String, CodingKey {
@@ -310,6 +353,8 @@ public struct SpeechFileResponse: Codable, Sendable, Equatable {
         case sampleRate = "sample_rate"
         case durationMs = "duration_ms"
         case voiceCacheHit = "voice_cache_hit"
+        case matchedClipId = "matched_clip_id"
+        case matchedClipScore = "matched_clip_score"
         case xAcpmTiming = "x_acpm_timing"
     }
 }
@@ -324,6 +369,11 @@ public struct VoiceProfile: Codable, Sendable, Equatable, Identifiable {
     public let durationMs: Int64
     public let sha256: String
     public let createdAt: String
+    public let clipCount: Int
+    public let totalDurationMs: Int64
+    public let defaultClipId: String?
+    public let tags: [String]
+    public let updatedAt: String?
 
     enum CodingKeys: String, CodingKey {
         case voiceId = "voice_id"
@@ -334,7 +384,84 @@ public struct VoiceProfile: Codable, Sendable, Equatable, Identifiable {
         case durationMs = "duration_ms"
         case sha256
         case createdAt = "created_at"
+        case clipCount = "clip_count"
+        case totalDurationMs = "total_duration_ms"
+        case defaultClipId = "default_clip_id"
+        case tags
+        case updatedAt = "updated_at"
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        voiceId = try c.decode(String.self, forKey: .voiceId)
+        name = try c.decode(String.self, forKey: .name)
+        referenceText = try c.decodeIfPresent(String.self, forKey: .referenceText)
+        language = try c.decodeIfPresent(String.self, forKey: .language)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes)
+        durationMs = try c.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0
+        sha256 = try c.decodeIfPresent(String.self, forKey: .sha256) ?? ""
+        createdAt = try c.decode(String.self, forKey: .createdAt)
+        clipCount = try c.decodeIfPresent(Int.self, forKey: .clipCount) ?? 0
+        totalDurationMs = try c.decodeIfPresent(Int64.self, forKey: .totalDurationMs) ?? durationMs
+        defaultClipId = try c.decodeIfPresent(String.self, forKey: .defaultClipId)
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+}
+
+public struct VoiceClip: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { clipId }
+    public let clipId: String
+    public let referenceText: String?
+    public let matchText: String?
+    public let tags: [String]
+    public let style: String?
+    public let source: String?
+    public let notes: String?
+    public let qualityScore: Float?
+    public let enabled: Bool
+    public let isDefault: Bool
+    public let durationMs: Int64
+    public let sha256: String
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case clipId = "clip_id"
+        case referenceText = "reference_text"
+        case matchText = "match_text"
+        case tags
+        case style
+        case source
+        case notes
+        case qualityScore = "quality_score"
+        case enabled
+        case isDefault = "is_default"
+        case durationMs = "duration_ms"
+        case sha256
+        case createdAt = "created_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        clipId = try c.decode(String.self, forKey: .clipId)
+        referenceText = try c.decodeIfPresent(String.self, forKey: .referenceText)
+        matchText = try c.decodeIfPresent(String.self, forKey: .matchText)
+        tags = try c.decodeIfPresent([String].self, forKey: .tags) ?? []
+        style = try c.decodeIfPresent(String.self, forKey: .style)
+        source = try c.decodeIfPresent(String.self, forKey: .source)
+        notes = try c.decodeIfPresent(String.self, forKey: .notes)
+        qualityScore = try c.decodeIfPresent(Float.self, forKey: .qualityScore)
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
+        durationMs = try c.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0
+        sha256 = try c.decodeIfPresent(String.self, forKey: .sha256) ?? ""
+        createdAt = try c.decode(String.self, forKey: .createdAt)
+    }
+}
+
+public struct VoiceDetailResponse: Codable, Sendable, Equatable {
+    public let voice: VoiceProfile
+    public let clips: [VoiceClip]
 }
 
 public struct VoicesListResponse: Codable, Sendable, Equatable {
@@ -343,31 +470,343 @@ public struct VoicesListResponse: Codable, Sendable, Equatable {
 
 public struct CreateVoiceRequest: Codable, Sendable, Equatable {
     public let name: String
-    public let referenceAudio: String
+    public let referenceAudio: String?
     public let referenceText: String?
+    public let matchText: String?
     public let language: String?
     public let notes: String?
+    public let tags: [String]
+    public let style: String?
+    public let source: String?
+    public let qualityScore: Float?
+    public let trimSilence: Bool
+    public let autoTranscribe: Bool
 
     enum CodingKeys: String, CodingKey {
         case name
         case referenceAudio = "reference_audio"
         case referenceText = "reference_text"
+        case matchText = "match_text"
         case language
         case notes
+        case tags
+        case style
+        case source
+        case qualityScore = "quality_score"
+        case trimSilence = "trim_silence"
+        case autoTranscribe = "auto_transcribe"
     }
 
     public init(
         name: String,
-        referenceAudio: String,
+        referenceAudio: String? = nil,
         referenceText: String? = nil,
+        matchText: String? = nil,
         language: String? = nil,
-        notes: String? = nil
+        notes: String? = nil,
+        tags: [String] = [],
+        style: String? = nil,
+        source: String? = nil,
+        qualityScore: Float? = nil,
+        trimSilence: Bool = false,
+        autoTranscribe: Bool = false
     ) {
         self.name = name
         self.referenceAudio = referenceAudio
         self.referenceText = referenceText
+        self.matchText = matchText
         self.language = language
         self.notes = notes
+        self.tags = tags
+        self.style = style
+        self.source = source
+        self.qualityScore = qualityScore
+        self.trimSilence = trimSilence
+        self.autoTranscribe = autoTranscribe
+    }
+}
+
+public struct UpdateVoiceRequest: Codable, Sendable, Equatable {
+    public let name: String?
+    public let language: String?
+    public let notes: String?
+    public let defaultClipId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case language
+        case notes
+        case defaultClipId = "default_clip_id"
+    }
+
+    public init(
+        name: String? = nil,
+        language: String? = nil,
+        notes: String? = nil,
+        defaultClipId: String? = nil
+    ) {
+        self.name = name
+        self.language = language
+        self.notes = notes
+        self.defaultClipId = defaultClipId
+    }
+}
+
+public struct AddVoiceClipItem: Codable, Sendable, Equatable {
+    public let referenceAudio: String
+    public let referenceText: String?
+    public let matchText: String?
+    public let tags: [String]
+    public let style: String?
+    public let source: String?
+    public let notes: String?
+    public let qualityScore: Float?
+    public let trimSilence: Bool
+    public let autoTranscribe: Bool
+    public let setDefault: Bool
+    public let updateIfDuplicate: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case referenceAudio = "reference_audio"
+        case referenceText = "reference_text"
+        case matchText = "match_text"
+        case tags
+        case style
+        case source
+        case notes
+        case qualityScore = "quality_score"
+        case trimSilence = "trim_silence"
+        case autoTranscribe = "auto_transcribe"
+        case setDefault = "set_default"
+        case updateIfDuplicate = "update_if_duplicate"
+    }
+
+    public init(
+        referenceAudio: String,
+        referenceText: String? = nil,
+        matchText: String? = nil,
+        tags: [String] = [],
+        style: String? = nil,
+        source: String? = nil,
+        notes: String? = nil,
+        qualityScore: Float? = nil,
+        trimSilence: Bool = false,
+        autoTranscribe: Bool = false,
+        setDefault: Bool = false,
+        updateIfDuplicate: Bool = false
+    ) {
+        self.referenceAudio = referenceAudio
+        self.referenceText = referenceText
+        self.matchText = matchText
+        self.tags = tags
+        self.style = style
+        self.source = source
+        self.notes = notes
+        self.qualityScore = qualityScore
+        self.trimSilence = trimSilence
+        self.autoTranscribe = autoTranscribe
+        self.setDefault = setDefault
+        self.updateIfDuplicate = updateIfDuplicate
+    }
+}
+
+public struct AddVoiceClipsRequest: Codable, Sendable, Equatable {
+    public let clips: [AddVoiceClipItem]?
+
+    public init(clips: [AddVoiceClipItem]) {
+        self.clips = clips
+    }
+}
+
+public struct VoiceImportError: Codable, Sendable, Equatable {
+    public let item: String
+    public let code: String
+    public let message: String
+}
+
+public struct AddVoiceClipsResponse: Codable, Sendable, Equatable {
+    public let voice: VoiceProfile
+    public let added: [VoiceClip]
+    public let deduplicated: [VoiceClip]
+    public let errors: [VoiceImportError]
+}
+
+public struct UpdateVoiceClipRequest: Codable, Sendable, Equatable {
+    public let referenceText: String?
+    public let matchText: String?
+    public let tags: [String]?
+    public let style: String?
+    public let source: String?
+    public let notes: String?
+    public let qualityScore: Float?
+    public let enabled: Bool?
+    public let setDefault: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case referenceText = "reference_text"
+        case matchText = "match_text"
+        case tags
+        case style
+        case source
+        case notes
+        case qualityScore = "quality_score"
+        case enabled
+        case setDefault = "set_default"
+    }
+
+    public init(
+        referenceText: String? = nil,
+        matchText: String? = nil,
+        tags: [String]? = nil,
+        style: String? = nil,
+        source: String? = nil,
+        notes: String? = nil,
+        qualityScore: Float? = nil,
+        enabled: Bool? = nil,
+        setDefault: Bool? = nil
+    ) {
+        self.referenceText = referenceText
+        self.matchText = matchText
+        self.tags = tags
+        self.style = style
+        self.source = source
+        self.notes = notes
+        self.qualityScore = qualityScore
+        self.enabled = enabled
+        self.setDefault = setDefault
+    }
+}
+
+public struct ImportVoiceClipsRequest: Codable, Sendable, Equatable {
+    public let indexPath: String?
+    public let dirPath: String?
+    public let baseDir: String?
+    public let trimSilence: Bool
+    public let autoTranscribe: Bool
+    public let updateIfDuplicate: Bool
+    public let defaultTags: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case indexPath = "index_path"
+        case dirPath = "dir_path"
+        case baseDir = "base_dir"
+        case trimSilence = "trim_silence"
+        case autoTranscribe = "auto_transcribe"
+        case updateIfDuplicate = "update_if_duplicate"
+        case defaultTags = "default_tags"
+    }
+
+    public init(
+        indexPath: String? = nil,
+        dirPath: String? = nil,
+        baseDir: String? = nil,
+        trimSilence: Bool = false,
+        autoTranscribe: Bool = false,
+        updateIfDuplicate: Bool = false,
+        defaultTags: [String] = []
+    ) {
+        self.indexPath = indexPath
+        self.dirPath = dirPath
+        self.baseDir = baseDir
+        self.trimSilence = trimSilence
+        self.autoTranscribe = autoTranscribe
+        self.updateIfDuplicate = updateIfDuplicate
+        self.defaultTags = defaultTags
+    }
+}
+
+public struct ImportVoiceClipsResponse: Codable, Sendable, Equatable {
+    public let voice: VoiceProfile
+    public let importedCount: Int
+    public let deduplicatedCount: Int
+    public let failedCount: Int
+    public let importedClipIds: [String]
+    public let errors: [VoiceImportError]
+
+    enum CodingKeys: String, CodingKey {
+        case voice
+        case importedCount = "imported_count"
+        case deduplicatedCount = "deduplicated_count"
+        case failedCount = "failed_count"
+        case importedClipIds = "imported_clip_ids"
+        case errors
+    }
+}
+
+public struct VoiceMatchRequest: Codable, Sendable, Equatable {
+    public let text: String
+    public let tags: [String]
+    public let style: String?
+    public let excludeClipIds: [String]
+    public let excludeSource: String?
+    public let topK: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case text
+        case tags
+        case style
+        case excludeClipIds = "exclude_clip_ids"
+        case excludeSource = "exclude_source"
+        case topK = "top_k"
+    }
+
+    public init(
+        text: String,
+        tags: [String] = [],
+        style: String? = nil,
+        excludeClipIds: [String] = [],
+        excludeSource: String? = nil,
+        topK: Int? = 5
+    ) {
+        self.text = text
+        self.tags = tags
+        self.style = style
+        self.excludeClipIds = excludeClipIds
+        self.excludeSource = excludeSource
+        self.topK = topK
+    }
+}
+
+public struct VoiceMatchCandidate: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { clipId }
+    public let clipId: String
+    public let score: Float
+    public let lexicalScore: Float
+    public let structureScore: Float
+    public let tagBonus: Float
+    public let qualityBonus: Float
+    public let referenceText: String?
+    public let matchText: String?
+    public let tags: [String]
+    public let style: String?
+    public let source: String?
+    public let durationMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case clipId = "clip_id"
+        case score
+        case lexicalScore = "lexical_score"
+        case structureScore = "structure_score"
+        case tagBonus = "tag_bonus"
+        case qualityBonus = "quality_bonus"
+        case referenceText = "reference_text"
+        case matchText = "match_text"
+        case tags
+        case style
+        case source
+        case durationMs = "duration_ms"
+    }
+}
+
+public struct VoiceMatchResponse: Codable, Sendable, Equatable {
+    public let voiceId: String
+    public let fallbackUsed: Bool
+    public let candidates: [VoiceMatchCandidate]
+
+    enum CodingKeys: String, CodingKey {
+        case voiceId = "voice_id"
+        case fallbackUsed = "fallback_used"
+        case candidates
     }
 }
 
@@ -539,19 +978,40 @@ public struct SpeechBatchItemInput: Codable, Sendable, Equatable {
     public let text: String
     public let outputFile: String
     public let instruct: String?
+    public let voiceClipId: String?
+    public let voiceTags: [String]
+    public let excludeClipIds: [String]
+    public let excludeSource: String?
 
     enum CodingKeys: String, CodingKey {
         case id
         case text
         case outputFile = "output_file"
         case instruct
+        case voiceClipId = "voice_clip_id"
+        case voiceTags = "voice_tags"
+        case excludeClipIds = "exclude_clip_ids"
+        case excludeSource = "exclude_source"
     }
 
-    public init(id: String, text: String, outputFile: String, instruct: String? = nil) {
+    public init(
+        id: String,
+        text: String,
+        outputFile: String,
+        instruct: String? = nil,
+        voiceClipId: String? = nil,
+        voiceTags: [String] = [],
+        excludeClipIds: [String] = [],
+        excludeSource: String? = nil
+    ) {
         self.id = id
         self.text = text
         self.outputFile = outputFile
         self.instruct = instruct
+        self.voiceClipId = voiceClipId
+        self.voiceTags = voiceTags
+        self.excludeClipIds = excludeClipIds
+        self.excludeSource = excludeSource
     }
 }
 
@@ -565,6 +1025,10 @@ public struct CreateSpeechBatchRequest: Codable, Sendable, Equatable {
     public let speed: Float?
     public let outputDir: String
     public let items: [SpeechBatchItemInput]
+    public let voiceClipId: String?
+    public let voiceTags: [String]
+    public let excludeClipIds: [String]
+    public let excludeSource: String?
 
     enum CodingKeys: String, CodingKey {
         case model
@@ -576,6 +1040,10 @@ public struct CreateSpeechBatchRequest: Codable, Sendable, Equatable {
         case speed
         case outputDir = "output_dir"
         case items
+        case voiceClipId = "voice_clip_id"
+        case voiceTags = "voice_tags"
+        case excludeClipIds = "exclude_clip_ids"
+        case excludeSource = "exclude_source"
     }
 
     public init(
@@ -587,7 +1055,11 @@ public struct CreateSpeechBatchRequest: Codable, Sendable, Equatable {
         xVectorOnlyMode: Bool = false,
         speed: Float? = nil,
         outputDir: String,
-        items: [SpeechBatchItemInput]
+        items: [SpeechBatchItemInput],
+        voiceClipId: String? = nil,
+        voiceTags: [String] = [],
+        excludeClipIds: [String] = [],
+        excludeSource: String? = nil
     ) {
         self.model = model
         self.voice = voice
@@ -598,6 +1070,10 @@ public struct CreateSpeechBatchRequest: Codable, Sendable, Equatable {
         self.speed = speed
         self.outputDir = outputDir
         self.items = items
+        self.voiceClipId = voiceClipId
+        self.voiceTags = voiceTags
+        self.excludeClipIds = excludeClipIds
+        self.excludeSource = excludeSource
     }
 }
 
@@ -608,6 +1084,8 @@ public struct SpeechBatchItemStatus: Codable, Sendable, Equatable, Identifiable 
     public let bytes: UInt64?
     public let durationMs: Int64?
     public let voiceCacheHit: Bool?
+    public let matchedClipId: String?
+    public let matchedClipScore: Float?
     public let error: String?
 
     enum CodingKeys: String, CodingKey {
@@ -617,6 +1095,8 @@ public struct SpeechBatchItemStatus: Codable, Sendable, Equatable, Identifiable 
         case bytes
         case durationMs = "duration_ms"
         case voiceCacheHit = "voice_cache_hit"
+        case matchedClipId = "matched_clip_id"
+        case matchedClipScore = "matched_clip_score"
         case error
     }
 
@@ -627,6 +1107,8 @@ public struct SpeechBatchItemStatus: Codable, Sendable, Equatable, Identifiable 
         bytes: UInt64? = nil,
         durationMs: Int64? = nil,
         voiceCacheHit: Bool? = nil,
+        matchedClipId: String? = nil,
+        matchedClipScore: Float? = nil,
         error: String? = nil
     ) {
         self.id = id
@@ -635,6 +1117,8 @@ public struct SpeechBatchItemStatus: Codable, Sendable, Equatable, Identifiable 
         self.bytes = bytes
         self.durationMs = durationMs
         self.voiceCacheHit = voiceCacheHit
+        self.matchedClipId = matchedClipId
+        self.matchedClipScore = matchedClipScore
         self.error = error
     }
 }
@@ -722,6 +1206,7 @@ public struct ModelStatusInfo: Codable, Sendable, Equatable, Identifiable {
     public let capability: String
     public let displayName: String
     public let selectedVariant: String?
+    public let runtimeId: String?
     public let installed: Bool
     public let state: String
     public let pinPolicy: String
@@ -736,6 +1221,7 @@ public struct ModelStatusInfo: Codable, Sendable, Equatable, Identifiable {
         case capability
         case displayName = "display_name"
         case selectedVariant = "selected_variant"
+        case runtimeId = "runtime_id"
         case installed
         case state
         case pinPolicy = "pin_policy"
@@ -751,6 +1237,7 @@ public struct ModelStatusInfo: Codable, Sendable, Equatable, Identifiable {
         capability: String,
         displayName: String,
         selectedVariant: String? = nil,
+        runtimeId: String? = nil,
         installed: Bool,
         state: String,
         pinPolicy: String,
@@ -764,6 +1251,7 @@ public struct ModelStatusInfo: Codable, Sendable, Equatable, Identifiable {
         self.capability = capability
         self.displayName = displayName
         self.selectedVariant = selectedVariant
+        self.runtimeId = runtimeId
         self.installed = installed
         self.state = state
         self.pinPolicy = pinPolicy
@@ -929,6 +1417,21 @@ public struct SystemConfigResponse: Codable, Sendable, Equatable {
         self.httpBaseUrl = httpBaseUrl
         self.modelOverrides = modelOverrides
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        budgetTier = try c.decode(String.self, forKey: .budgetTier)
+        budgetOverrideMb = try c.decodeIfPresent(UInt64.self, forKey: .budgetOverrideMb)
+        effectiveBudget = try c.decode(ResourceVectorDTO.self, forKey: .effectiveBudget)
+        dataDir = try c.decode(String.self, forKey: .dataDir)
+        modelsDir = try c.decode(String.self, forKey: .modelsDir)
+        voicesDir = try c.decode(String.self, forKey: .voicesDir)
+        configPath = try c.decode(String.self, forKey: .configPath)
+        mdnsHostname = try c.decodeIfPresent(String.self, forKey: .mdnsHostname)
+        mdnsBaseUrl = try c.decodeIfPresent(String.self, forKey: .mdnsBaseUrl)
+        httpBaseUrl = try c.decode(String.self, forKey: .httpBaseUrl)
+        modelOverrides = try c.decodeIfPresent([String: ModelConfigOverrideSummary].self, forKey: .modelOverrides) ?? [:]
+    }
 }
 
 public struct UpdateSystemConfigRequest: Codable, Sendable, Equatable {
@@ -950,6 +1453,277 @@ public struct UpdateSystemConfigRequest: Codable, Sendable, Equatable {
         self.budgetTier = budgetTier
         self.budgetOverrideMb = budgetOverrideMb
         self.clearBudgetOverride = clearBudgetOverride
+    }
+}
+
+public struct VideoSegmentJobInput: Codable, Sendable, Equatable {
+    public let id: String?
+    public let startSec: Double
+    public let endSec: Double
+    public let promptSec: Double?
+    public let box: [Float]?
+    public let positivePoints: [[Float]]
+    public let negativePoints: [[Float]]
+    public let outputPath: String?
+    public let skipExisting: Bool
+    public let returnNpzBase64: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case startSec = "start_sec"
+        case endSec = "end_sec"
+        case promptSec = "prompt_sec"
+        case box
+        case positivePoints = "positive_points"
+        case negativePoints = "negative_points"
+        case outputPath = "output_path"
+        case skipExisting = "skip_existing"
+        case returnNpzBase64 = "return_npz_base64"
+    }
+
+    public init(
+        id: String? = nil,
+        startSec: Double,
+        endSec: Double,
+        promptSec: Double? = nil,
+        box: [Float]? = nil,
+        positivePoints: [[Float]] = [],
+        negativePoints: [[Float]] = [],
+        outputPath: String? = nil,
+        skipExisting: Bool = true,
+        returnNpzBase64: Bool = false
+    ) {
+        self.id = id
+        self.startSec = startSec
+        self.endSec = endSec
+        self.promptSec = promptSec
+        self.box = box
+        self.positivePoints = positivePoints
+        self.negativePoints = negativePoints
+        self.outputPath = outputPath
+        self.skipExisting = skipExisting
+        self.returnNpzBase64 = returnNpzBase64
+    }
+}
+
+public struct VideoSegmentRequest: Codable, Sendable, Equatable {
+    public let model: String
+    public let filePath: String
+    public let crop: String?
+    public let fps: Double?
+    public let maskScale: Float
+    public let jobs: [VideoSegmentJobInput]
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case filePath = "file_path"
+        case crop
+        case fps
+        case maskScale = "mask_scale"
+        case jobs
+    }
+
+    public init(
+        model: String = "video-seg-sam2.1-large",
+        filePath: String,
+        crop: String? = nil,
+        fps: Double? = nil,
+        maskScale: Float = 0.5,
+        jobs: [VideoSegmentJobInput]
+    ) {
+        self.model = model
+        self.filePath = filePath
+        self.crop = crop
+        self.fps = fps
+        self.maskScale = maskScale
+        self.jobs = jobs
+    }
+}
+
+public struct VideoSegmentJobResult: Codable, Sendable, Equatable {
+    public let id: String?
+    public let startSec: Double
+    public let endSec: Double
+    public let startFrame: Int
+    public let frameCount: Int
+    public let promptFrameOffset: Int
+    public let outputPath: String?
+    public let skipped: Bool
+    public let coverMean: Float
+    public let coverMin: Float
+    public let emptyFrames: Int
+    public let decodeMs: Double
+    public let npzBase64: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case startSec = "start_sec"
+        case endSec = "end_sec"
+        case startFrame = "start_frame"
+        case frameCount = "frame_count"
+        case promptFrameOffset = "prompt_frame_offset"
+        case outputPath = "output_path"
+        case skipped
+        case coverMean = "cover_mean"
+        case coverMin = "cover_min"
+        case emptyFrames = "empty_frames"
+        case decodeMs = "decode_ms"
+        case npzBase64 = "npz_base64"
+    }
+}
+
+public struct VideoSegmentResponse: Codable, Sendable, Equatable {
+    public let model: String
+    public let device: String
+    public let fps: Double
+    public let maskWidth: Int
+    public let maskHeight: Int
+    public let jobs: [VideoSegmentJobResult]
+    public let xAcpmTiming: TimingMetrics?
+
+    enum CodingKeys: String, CodingKey {
+        case model
+        case device
+        case fps
+        case maskWidth = "mask_width"
+        case maskHeight = "mask_height"
+        case jobs
+        case xAcpmTiming = "x_acpm_timing"
+    }
+}
+
+public enum RuntimeKind: String, Codable, Sendable, Equatable {
+    case nativeBinary = "native_binary"
+    case pythonVenv = "python_venv"
+}
+
+public enum RuntimeSetupPhase: String, Codable, Sendable, Equatable {
+    case idle
+    case installing
+    case ready
+    case failed
+}
+
+public struct RuntimeStatusInfo: Codable, Sendable, Equatable, Identifiable {
+    public let id: String
+    public let displayName: String
+    public let kind: RuntimeKind
+    public let ready: Bool
+    public let managed: Bool
+    public let canSetup: Bool
+    public let executablePath: String?
+    public let executableOverride: String?
+    public let managedDir: String?
+    public let uvPath: String?
+    public let device: String?
+    public let packages: [String: String]
+    public let setupPhase: RuntimeSetupPhase
+    public let setupMessage: String?
+    public let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case displayName = "display_name"
+        case kind
+        case ready
+        case managed
+        case canSetup = "can_setup"
+        case executablePath = "executable_path"
+        case executableOverride = "executable_override"
+        case managedDir = "managed_dir"
+        case uvPath = "uv_path"
+        case device
+        case packages
+        case setupPhase = "setup_phase"
+        case setupMessage = "setup_message"
+        case error
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        kind = try c.decode(RuntimeKind.self, forKey: .kind)
+        ready = try c.decode(Bool.self, forKey: .ready)
+        managed = try c.decode(Bool.self, forKey: .managed)
+        canSetup = try c.decode(Bool.self, forKey: .canSetup)
+        executablePath = try c.decodeIfPresent(String.self, forKey: .executablePath)
+        executableOverride = try c.decodeIfPresent(String.self, forKey: .executableOverride)
+        managedDir = try c.decodeIfPresent(String.self, forKey: .managedDir)
+        uvPath = try c.decodeIfPresent(String.self, forKey: .uvPath)
+        device = try c.decodeIfPresent(String.self, forKey: .device)
+        packages = try c.decodeIfPresent([String: String].self, forKey: .packages) ?? [:]
+        setupPhase = try c.decodeIfPresent(RuntimeSetupPhase.self, forKey: .setupPhase) ?? .idle
+        setupMessage = try c.decodeIfPresent(String.self, forKey: .setupMessage)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+}
+
+public struct RuntimesListResponse: Codable, Sendable, Equatable {
+    public let runtimes: [RuntimeStatusInfo]
+}
+
+public struct UpdateRuntimeConfigRequest: Codable, Sendable, Equatable {
+    public let executablePath: String?
+    public let clearOverride: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case executablePath = "executable_path"
+        case clearOverride = "clear_override"
+    }
+
+    public init(executablePath: String? = nil, clearOverride: Bool = false) {
+        self.executablePath = executablePath
+        self.clearOverride = clearOverride
+    }
+}
+
+public struct ModelScanCandidate: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { "\(modelId)|\(path)" }
+    public let modelId: String
+    public let displayName: String
+    public let capability: String
+    public let path: String
+    public let detectedQuant: String?
+    public let sourceLabel: String
+    public let alreadyInstalled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case modelId = "model_id"
+        case displayName = "display_name"
+        case capability
+        case path
+        case detectedQuant = "detected_quant"
+        case sourceLabel = "source_label"
+        case alreadyInstalled = "already_installed"
+    }
+}
+
+public struct ModelScanRequest: Codable, Sendable, Equatable {
+    public let autoBind: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case autoBind = "auto_bind"
+    }
+
+    public init(autoBind: Bool = false) {
+        self.autoBind = autoBind
+    }
+}
+
+public struct ModelScanResponse: Codable, Sendable, Equatable {
+    public let candidates: [ModelScanCandidate]
+    public let boundModelIds: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case candidates
+        case boundModelIds = "bound_model_ids"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        candidates = try c.decodeIfPresent([ModelScanCandidate].self, forKey: .candidates) ?? []
+        boundModelIds = try c.decodeIfPresent([String].self, forKey: .boundModelIds) ?? []
     }
 }
 

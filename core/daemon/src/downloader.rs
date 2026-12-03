@@ -885,8 +885,9 @@ mod tests {
             Arc::new(MockTelemetry::mac_16gb()),
             diagnostics,
             SupervisorConfig {
-                worker_mlx_bin: None,
-                worker_speech_bin: None,
+                runtime_cli_overrides: BTreeMap::new(),
+                runtime_file_overrides: BTreeMap::new(),
+                worker_sam2_script: None,
                 model_overrides: BTreeMap::<String, ModelOverrideConfig>::new(),
                 budget_tier: BudgetTier::Balanced,
                 budget_override_mb: None,

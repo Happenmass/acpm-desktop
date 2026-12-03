@@ -2,7 +2,7 @@
 
 `acpm-desktop` 是面向桌面端的本地 AI 模型统一管理与推理调度后端（`acpm` Android AI SDK 的桌面端姊妹项目），首发针对 **macOS 15+ Apple Silicon（MLX）**，并在核心调度与协议层原生预留 **Windows x64 + CUDA** 跨平台扩展。
 
-它将本地 **Yanmo CoT 后纠错 LLM（4B / 9B）**、**Qwen3-ASR（0.6B / 1.7B）**、**Qwen3-TTS（支持参考音频音色克隆）**、**TransNetV2 视频分镜切点检测** 以及内置 **Pyannote 3.0 CPU VAD（`sherpa-onnx`）** 统一纳管在进程隔离的运行时之后，向「言墨输入法」、视频制作工作流及任意跨设备客户端（通过固定域名 `http://acpm.local:18790`）提供标准、高并发抢占安全、可观测的本地接口。
+它将本地 **Yanmo CoT 后纠错 LLM（4B / 9B）**、**Qwen3-ASR（0.6B / 1.7B）**、**Qwen3-TTS（支持参考音频音色克隆）**、**TransNetV2 视频分镜切点检测**、**SAM 2.1 视频目标分割跟踪** 以及内置 **Pyannote 3.0 CPU VAD（`sherpa-onnx`）** 统一纳管在进程隔离的运行时之后，向「言墨输入法」、视频制作工作流及任意跨设备客户端（通过固定域名 `http://acpm.local:18790`）提供标准、高并发抢占安全、可观测的本地接口。
 
 ## HuggingFace 公开模型权重（标准 Hub 自动发现与在线下载）
 
@@ -49,6 +49,7 @@
 | `qwen3-tts-0.6b` / `1.7b` | `tts` | `mlx-swift` (`MLXAudioTTS`) | `cuda-qwen-tts` | 参考音频音色克隆、音色库持久化、可抢占批量合成 | MLX Community |
 | `speech-vad-pyannote` | `vad` | `sherpa-onnx` (CPU) | `sherpa-onnx` (CPU) | Pyannote 3.0 ONNX（随 `AcpmRuntime.app` 内置开箱即用） | `sherpa-onnx` |
 | `video-shot-transnetv2` | `shot` | `onnxruntime` (CPU) | `onnxruntime` (CPU) | TransNetV2 分镜切点、渐变与黑场安全帧检测（~31 MB） | [elya5/transnetv2](https://huggingface.co/elya5/transnetv2) |
+| `video-seg-sam2.1-large` | `segment` | `python-torch` (`mps`) | `python-torch` (`cuda`) | Meta SAM 2.1 Hiera Large 视频目标跟踪分割、框/点双向传播与统一 Runtime 管理 | [facebook/sam2.1-hiera-large](https://huggingface.co/facebook/sam2.1-hiera-large) |
 
 > 说明：面向输入法后端场景，当前仅启用 CPU VAD（说话人分离 `speech-speaker-eres2net` 暂缓接入，接口返回 `501 DIARIZATION_DEFERRED`）。
 
@@ -59,10 +60,12 @@ acpm-desktop/
 ├─ docs/
 │  ├─ INTEGRATION.md           # 第三方软件 / 言墨输入法 HTTP/SSE/SDK 接入文档
 │  └─ spec/                    # 正式架构、API、Worker 协议、调度、UI 与 OpenAPI 规范
-├─ manifests/                  # 逻辑模型注册清单 (registry.example.json)
+├─ manifests/                  # 逻辑模型注册清单 (registry.example.json，含 runtime_id 与 weight_spec)
 ├─ core/                       # Rust 控制面工作空间 (protocol / pal / scheduler / registry / daemon / worker-speech)
+│  └─ daemon/src/              # 分层实现：weight_store / runtimes / worker_pool / scheduler / pipelines / supervisor
 ├─ workers/
 │  ├─ macos-mlx/               # Swift Package: EngineLLM/ASR/TTS + acpm-worker-mlx
+│  ├─ python-sam2/             # Python SAM 2.1 视频分割 Worker + uv 托管依赖清单
 │  └─ windows-cuda/            # Windows + CUDA Worker 预留说明
 ├─ apps/
 │  ├─ macos-console/           # AcpmRuntime 菜单栏 + 运行控制台 App
@@ -100,6 +103,7 @@ npx skills add Happenmass/acpm-desktop --skill acpm-audio -g -y
   swift test --package-path workers/macos-mlx --build-system native
   swift test --package-path apps/macos-console
   python3 -m unittest discover -s clients/python/tests
+  python3 -m unittest discover -s workers/python-sam2/tests
   ```
 - **打包可分发的 `AcpmRuntime.app` 与 `AcpmRuntime-macos-arm64.dmg`**：
   ```sh

@@ -236,6 +236,16 @@ components:
           default: wav
         output_path:
           type: [string, "null"]
+        voice_clip_id:
+          type: [string, "null"]
+        voice_tags:
+          type: array
+          items: { type: string }
+        exclude_clip_ids:
+          type: array
+          items: { type: string }
+        exclude_source:
+          type: [string, "null"]
     SpeechFileResponse:
       type: object
       required: [output_path, bytes, sample_rate, duration_ms]
@@ -245,6 +255,8 @@ components:
         sample_rate: { type: integer }
         duration_ms: { type: integer }
         voice_cache_hit: { type: boolean }
+        matched_clip_id: { type: [string, "null"] }
+        matched_clip_score: { type: [number, "null"] }
         x_acpm_timing:
           $ref: '#/components/schemas/TimingMetrics'
     VoiceProfile:
@@ -255,9 +267,62 @@ components:
         name: { type: string }
         reference_text: { type: [string, "null"] }
         language: { type: [string, "null"] }
+        notes: { type: [string, "null"] }
         duration_ms: { type: integer }
         sha256: { type: string }
         created_at: { type: string, format: date-time }
+        clip_count: { type: integer }
+        total_duration_ms: { type: integer }
+        default_clip_id: { type: [string, "null"] }
+        tags:
+          type: array
+          items: { type: string }
+        updated_at: { type: [string, "null"], format: date-time }
+    VoiceClip:
+      type: object
+      required: [clip_id, enabled, is_default, duration_ms, sha256, created_at]
+      properties:
+        clip_id: { type: string }
+        reference_text: { type: [string, "null"] }
+        match_text: { type: [string, "null"] }
+        tags:
+          type: array
+          items: { type: string }
+        style: { type: [string, "null"] }
+        source: { type: [string, "null"] }
+        notes: { type: [string, "null"] }
+        quality_score: { type: [number, "null"] }
+        enabled: { type: boolean }
+        is_default: { type: boolean }
+        duration_ms: { type: integer }
+        sha256: { type: string }
+        created_at: { type: string, format: date-time }
+    VoiceMatchResponse:
+      type: object
+      required: [voice_id, fallback_used, candidates]
+      properties:
+        voice_id: { type: string }
+        fallback_used: { type: boolean }
+        candidates:
+          type: array
+          items:
+            type: object
+            required: [clip_id, score, lexical_score, structure_score, tag_bonus, quality_bonus, duration_ms]
+            properties:
+              clip_id: { type: string }
+              score: { type: number }
+              lexical_score: { type: number }
+              structure_score: { type: number }
+              tag_bonus: { type: number }
+              quality_bonus: { type: number }
+              reference_text: { type: [string, "null"] }
+              match_text: { type: [string, "null"] }
+              tags:
+                type: array
+                items: { type: string }
+              style: { type: [string, "null"] }
+              source: { type: [string, "null"] }
+              duration_ms: { type: integer }
     VadResponse:
       type: object
       required: [segments, duration_ms]
@@ -328,6 +393,120 @@ components:
           items: { type: number }
         x_acpm_timing:
           $ref: '#/components/schemas/TimingMetrics'
+    VideoSegmentJobInput:
+      type: object
+      required: [start_sec, end_sec]
+      properties:
+        id: { type: [string, "null"] }
+        start_sec: { type: number }
+        end_sec: { type: number }
+        prompt_sec: { type: [number, "null"] }
+        box:
+          type: [array, "null"]
+          minItems: 4
+          maxItems: 4
+          items: { type: number }
+        positive_points:
+          type: array
+          items:
+            type: array
+            items: { type: number }
+        negative_points:
+          type: array
+          items:
+            type: array
+            items: { type: number }
+        output_path: { type: [string, "null"] }
+        skip_existing: { type: boolean, default: true }
+        return_npz_base64: { type: boolean, default: false }
+    VideoSegmentRequest:
+      type: object
+      required: [file_path, jobs]
+      properties:
+        model: { type: string, default: video-seg-sam2.1-large }
+        file_path: { type: string }
+        crop: { type: [string, "null"] }
+        fps: { type: [number, "null"] }
+        mask_scale: { type: number, default: 0.5 }
+        jobs:
+          type: array
+          items:
+            $ref: '#/components/schemas/VideoSegmentJobInput'
+    VideoSegmentJobResult:
+      type: object
+      required: [start_sec, end_sec, start_frame, frame_count, prompt_frame_offset, skipped, cover_mean, cover_min, empty_frames, decode_ms]
+      properties:
+        id: { type: [string, "null"] }
+        start_sec: { type: number }
+        end_sec: { type: number }
+        start_frame: { type: integer }
+        frame_count: { type: integer }
+        prompt_frame_offset: { type: integer }
+        output_path: { type: [string, "null"] }
+        skipped: { type: boolean }
+        cover_mean: { type: number }
+        cover_min: { type: number }
+        empty_frames: { type: integer }
+        decode_ms: { type: number }
+        npz_base64: { type: [string, "null"] }
+    VideoSegmentResponse:
+      type: object
+      required: [model, device, fps, mask_width, mask_height, jobs]
+      properties:
+        model: { type: string }
+        device: { type: string }
+        fps: { type: number }
+        mask_width: { type: integer }
+        mask_height: { type: integer }
+        jobs:
+          type: array
+          items:
+            $ref: '#/components/schemas/VideoSegmentJobResult'
+        x_acpm_timing:
+          $ref: '#/components/schemas/TimingMetrics'
+    RuntimeStatusInfo:
+      type: object
+      required: [id, display_name, kind, ready, managed, can_setup, setup_phase]
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+        kind: { type: string, enum: [native_binary, python_venv] }
+        ready: { type: boolean }
+        managed: { type: boolean }
+        can_setup: { type: boolean }
+        executable_path: { type: [string, "null"] }
+        executable_override: { type: [string, "null"] }
+        managed_dir: { type: [string, "null"] }
+        uv_path: { type: [string, "null"] }
+        device: { type: [string, "null"] }
+        packages:
+          type: object
+          additionalProperties: { type: string }
+        setup_phase: { type: string, enum: [idle, installing, ready, failed] }
+        setup_message: { type: [string, "null"] }
+        error: { type: [string, "null"] }
+    ModelScanCandidate:
+      type: object
+      required: [model_id, display_name, capability, path, source_label, already_installed]
+      properties:
+        model_id: { type: string }
+        display_name: { type: string }
+        capability: { type: string }
+        path: { type: string }
+        detected_quant: { type: [string, "null"] }
+        source_label: { type: string }
+        already_installed: { type: boolean }
+    ModelScanResponse:
+      type: object
+      required: [candidates, bound_model_ids]
+      properties:
+        candidates:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelScanCandidate'
+        bound_model_ids:
+          type: array
+          items: { type: string }
     DiarizationResponse:
       type: object
       required: [turns, speaker_count]
@@ -513,19 +692,24 @@ paths:
                     items:
                       $ref: '#/components/schemas/VoiceProfile'
     post:
-      summary: Register a named reference voice for cloning
+      summary: Register a named reference voice (empty or with initial reference audio)
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [name, reference_audio]
+              required: [name]
               properties:
                 name: { type: string }
-                reference_audio: { type: string }
+                reference_audio: { type: [string, "null"] }
                 reference_text: { type: [string, "null"] }
                 language: { type: [string, "null"] }
+                trim_silence: { type: boolean }
+                auto_transcribe: { type: boolean }
+                tags:
+                  type: array
+                  items: { type: string }
       responses:
         "201":
           description: Registered voice
@@ -534,6 +718,34 @@ paths:
               schema:
                 $ref: '#/components/schemas/VoiceProfile'
   /v1/audio/voices/{voice_id}:
+    get:
+      summary: Get a registered voice profile
+      parameters:
+        - name: voice_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Voice profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceProfile'
+    patch:
+      summary: Update voice metadata or default clip
+      parameters:
+        - name: voice_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Updated voice profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceProfile'
     delete:
       summary: Delete a registered reference voice
       parameters:
@@ -544,6 +756,90 @@ paths:
       responses:
         "204":
           description: Deleted
+  /v1/audio/voices/{voice_id}/clips:
+    get:
+      summary: List all clips inside a voice
+      parameters:
+        - name: voice_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Voice profile and clips
+    post:
+      summary: Add one or more reference clips to a voice
+      parameters:
+        - name: voice_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "201":
+          description: Clips added
+  /v1/audio/voices/{voice_id}/clips/{clip_id}:
+    patch:
+      summary: Update clip metadata or enabled/default state
+      parameters:
+        - name: voice_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: clip_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Updated clip
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceClip'
+    delete:
+      summary: Delete a single clip from a voice
+      parameters:
+        - name: voice_id
+          in: path
+          required: true
+          schema: { type: string }
+        - name: clip_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Updated voice profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceProfile'
+  /v1/audio/voices/{voice_id}/import:
+    post:
+      summary: Bulk import clips from an index.json or audio directory
+      parameters:
+        - name: voice_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Import summary
+  /v1/audio/voices/{voice_id}/match:
+    post:
+      summary: Preview Top-K content-matched clips for target synthesis text
+      parameters:
+        - name: voice_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Matched candidates
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceMatchResponse'
   /v1/audio/vad:
     post:
       summary: Voice activity detection (Pyannote 3.0)
@@ -593,6 +889,33 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ShotDetectionResponse'
+  /v1/video/segments:
+    post:
+      summary: Video object segmentation and tracking (SAM 2.1)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VideoSegmentRequest'
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, jobs]
+              properties:
+                file: { type: string, format: binary }
+                jobs: { type: string }
+                model: { type: string, default: video-seg-sam2.1-large }
+                crop: { type: string }
+                fps: { type: number }
+                mask_scale: { type: number }
+      responses:
+        "200":
+          description: Segmented mask metadata and optional base64 .npz payloads
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VideoSegmentResponse'
   /v1/audio/diarization:
     post:
       summary: Speaker diarization (Pyannote + ERes2NetV2)
@@ -679,6 +1002,24 @@ paths:
       responses:
         "202":
           description: Prewarm scheduled
+  /v1/models/scan:
+    post:
+      summary: Scan local weight caches via declarative manifest weight_spec
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                auto_bind: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Discovered local model candidates and any auto-bound IDs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelScanResponse'
   /v1/system/status:
     get:
       summary: Current runtime memory, pressure, thermal, and worker snapshot
@@ -726,3 +1067,72 @@ paths:
                   unloaded_models:
                     type: array
                     items: { type: string }
+  /v1/system/runtimes:
+    get:
+      summary: List registered execution runtimes and readiness status
+      responses:
+        "200":
+          description: Runtime list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [runtimes]
+                properties:
+                  runtimes:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/RuntimeStatusInfo'
+  /v1/system/runtimes/{runtime_id}:
+    get:
+      summary: Inspect a single execution runtime by ID
+      parameters:
+        - name: runtime_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Runtime status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeStatusInfo'
+    patch:
+      summary: Bind or clear a custom executable path for a runtime
+      parameters:
+        - name: runtime_id
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                executable_path: { type: [string, "null"] }
+                clear_override: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Updated runtime status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeStatusInfo'
+  /v1/system/runtimes/{runtime_id}/setup:
+    post:
+      summary: Provision a managed runtime environment (e.g. python-torch via uv)
+      parameters:
+        - name: runtime_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "202":
+          description: Setup started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeStatusInfo'

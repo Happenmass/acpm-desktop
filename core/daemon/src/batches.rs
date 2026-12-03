@@ -106,6 +106,18 @@ impl BatchEntry {
     }
 }
 
+struct PlannedBatchItem {
+    orig_idx: usize,
+    id: String,
+    text: String,
+    instruct: Option<String>,
+    voice: Option<String>,
+    reference_audio: Option<String>,
+    reference_text: Option<String>,
+    matched_clip_id: Option<String>,
+    out_path: String,
+}
+
 #[derive(Clone)]
 pub struct BatchManager {
     supervisor: RuntimeSupervisor,
@@ -182,26 +194,9 @@ impl BatchManager {
             message: format!("Cannot create output_dir '{}': {e}", output_dir.display()),
         })?;
 
-        let resolved_voice = self
-            .voices
-            .resolve_for_speech(
-                req.voice.clone(),
-                req.reference_audio.clone(),
-                req.reference_text.clone(),
-            )
-            .map_err(|e| match e {
-                crate::voices::VoiceStoreError::InvalidAudio { code, message } => {
-                    BatchError::InvalidAudio { code, message }
-                }
-                other => BatchError::InvalidRequest {
-                    code: "INVALID_VOICE_REFERENCE",
-                    message: format!("{other:?}"),
-                },
-            })?;
-
         let mut planned_items = Vec::with_capacity(req.items.len());
         let mut status_items = Vec::with_capacity(req.items.len());
-        for item in &req.items {
+        for (orig_idx, item) in req.items.iter().enumerate() {
             if item.id.trim().is_empty() {
                 return Err(BatchError::InvalidRequest {
                     code: "EMPTY_ITEM_ID",
@@ -217,22 +212,88 @@ impl BatchManager {
             let safe_rel = validate_relative_output_file(&item.output_file)?;
             let out_path = output_dir.join(&safe_rel);
             let out_str = out_path.to_string_lossy().into_owned();
-            planned_items.push((
-                item.id.clone(),
-                item.text.clone(),
-                item.instruct.clone().or_else(|| req.instruct.clone()),
-                out_str.clone(),
-            ));
+
+            let item_instruct = item.instruct.clone().or_else(|| req.instruct.clone());
+            let item_clip_id = item.voice_clip_id.clone().or_else(|| req.voice_clip_id.clone());
+            let item_tags = if item.voice_tags.is_empty() {
+                &req.voice_tags
+            } else {
+                &item.voice_tags
+            };
+            let item_excl_clips = if item.exclude_clip_ids.is_empty() {
+                &req.exclude_clip_ids
+            } else {
+                &item.exclude_clip_ids
+            };
+            let item_excl_source = item
+                .exclude_source
+                .as_deref()
+                .or(req.exclude_source.as_deref());
+
+            let resolved_voice = self
+                .voices
+                .resolve_for_speech(
+                    &item.text,
+                    req.voice.clone(),
+                    req.reference_audio.clone(),
+                    req.reference_text.clone(),
+                    item_clip_id,
+                    item_tags,
+                    item_excl_clips,
+                    item_excl_source,
+                    item_instruct.as_deref(),
+                )
+                .map_err(|e| match e {
+                    crate::voices::VoiceStoreError::InvalidAudio { code, message } => {
+                        BatchError::InvalidAudio { code, message }
+                    }
+                    other => BatchError::InvalidRequest {
+                        code: other.code(),
+                        message: other.message().to_string(),
+                    },
+                })?;
+
             status_items.push(SpeechBatchItemStatus {
                 id: item.id.clone(),
-                output_path: out_str,
+                output_path: out_str.clone(),
                 status: SpeechBatchItemState::Pending,
                 bytes: None,
                 duration_ms: None,
                 voice_cache_hit: None,
+                matched_clip_id: resolved_voice.matched_clip_id.clone(),
+                matched_clip_score: resolved_voice.matched_clip_score,
                 error: None,
             });
+            planned_items.push(PlannedBatchItem {
+                orig_idx,
+                id: item.id.clone(),
+                text: item.text.clone(),
+                instruct: item_instruct,
+                voice: resolved_voice.voice,
+                reference_audio: resolved_voice.reference_audio,
+                reference_text: resolved_voice.reference_text,
+                matched_clip_id: resolved_voice.matched_clip_id,
+                out_path: out_str,
+            });
         }
+
+        // Group execution order by matched_clip_id so sentences sharing a reference clip
+        // execute back-to-back and maximize Worker conditioning cache hits.
+        let mut first_clip_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for p in &planned_items {
+            if let Some(ref cid) = p.matched_clip_id {
+                first_clip_idx.entry(cid.clone()).or_insert(p.orig_idx);
+            }
+        }
+        planned_items.sort_by_key(|p| {
+            let group_ord = p
+                .matched_clip_id
+                .as_deref()
+                .and_then(|cid| first_clip_idx.get(cid).copied())
+                .unwrap_or(p.orig_idx);
+            (group_ord, p.orig_idx)
+        });
 
         let batch_id = format!("sb_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let now = Utc::now().to_rfc3339();
@@ -270,9 +331,6 @@ impl BatchManager {
                 .run_batch_loop(
                     batch_id,
                     model,
-                    resolved_voice.voice,
-                    resolved_voice.reference_audio,
-                    resolved_voice.reference_text,
                     x_vector_only_mode,
                     speed,
                     caller,
@@ -291,19 +349,18 @@ impl BatchManager {
         self,
         batch_id: String,
         model: String,
-        voice: Option<String>,
-        reference_audio: Option<String>,
-        reference_text: Option<String>,
         x_vector_only_mode: bool,
         speed: Option<f32>,
         caller: String,
-        planned_items: Vec<(String, String, Option<String>, String)>,
+        planned_items: Vec<PlannedBatchItem>,
         entry: Arc<BatchEntry>,
         mut signal_rx: watch::Receiver<BatchControlSignal>,
     ) {
         let mut cancelled = false;
 
-        for (idx, (item_id, text, instruct, out_path)) in planned_items.into_iter().enumerate() {
+        for planned in planned_items {
+            let idx = planned.orig_idx;
+            let item_id = planned.id;
             // Respect Pause / Cancel before touching GPU slot for the next sentence.
             loop {
                 let sig = *signal_rx.borrow();
@@ -371,15 +428,19 @@ impl BatchManager {
 
             let speech_req = SpeechRequest {
                 model: model.clone(),
-                input: text,
-                voice: voice.clone(),
-                instruct,
-                reference_audio: reference_audio.clone(),
-                reference_text: reference_text.clone(),
+                input: planned.text,
+                voice: planned.voice,
+                instruct: planned.instruct,
+                reference_audio: planned.reference_audio,
+                reference_text: planned.reference_text,
                 x_vector_only_mode,
                 speed,
                 response_format: Some("wav".to_string()),
-                output_path: Some(out_path.clone()),
+                output_path: Some(planned.out_path),
+                voice_clip_id: planned.matched_clip_id,
+                voice_tags: Vec::new(),
+                exclude_clip_ids: Vec::new(),
+                exclude_source: None,
             };
             let ctx = RequestContext {
                 request_id: format!("{batch_id}-{item_id}"),
@@ -825,8 +886,12 @@ sys.exit(0)
             Arc::new(MockTelemetry::mac_16gb()),
             diagnostics,
             SupervisorConfig {
-                worker_mlx_bin: Some(mock_worker),
-                worker_speech_bin: None,
+                runtime_cli_overrides: BTreeMap::from([(
+                    "mlx-swift".to_string(),
+                    mock_worker,
+                )]),
+                runtime_file_overrides: BTreeMap::new(),
+                worker_sam2_script: None,
                 model_overrides: overrides,
                 budget_tier: BudgetTier::Balanced,
                 budget_override_mb: Some(budget_mb),
@@ -873,26 +938,46 @@ sys.exit(0)
                             text: "第一句".to_string(),
                             output_file: "01.wav".to_string(),
                             instruct: None,
+                            voice_clip_id: None,
+                            voice_tags: vec![],
+                            exclude_clip_ids: vec![],
+                            exclude_source: None,
                         },
                         SpeechBatchItemInput {
                             id: "s2".to_string(),
                             text: "第二句".to_string(),
                             output_file: "02.wav".to_string(),
                             instruct: None,
+                            voice_clip_id: None,
+                            voice_tags: vec![],
+                            exclude_clip_ids: vec![],
+                            exclude_source: None,
                         },
                         SpeechBatchItemInput {
                             id: "s3".to_string(),
                             text: "第三句".to_string(),
                             output_file: "03.wav".to_string(),
                             instruct: None,
+                            voice_clip_id: None,
+                            voice_tags: vec![],
+                            exclude_clip_ids: vec![],
+                            exclude_source: None,
                         },
                         SpeechBatchItemInput {
                             id: "s4".to_string(),
                             text: "第四句".to_string(),
                             output_file: "04.wav".to_string(),
                             instruct: None,
+                            voice_clip_id: None,
+                            voice_tags: vec![],
+                            exclude_clip_ids: vec![],
+                            exclude_source: None,
                         },
                     ],
+                    voice_clip_id: None,
+                    voice_tags: vec![],
+                    exclude_clip_ids: vec![],
+                    exclude_source: None,
                 },
                 "dubbing".to_string(),
             )
@@ -1012,7 +1097,15 @@ sys.exit(0)
                         text: "escape".to_string(),
                         output_file: "../escape.wav".to_string(),
                         instruct: None,
+                        voice_clip_id: None,
+                        voice_tags: vec![],
+                        exclude_clip_ids: vec![],
+                        exclude_source: None,
                     }],
+                    voice_clip_id: None,
+                    voice_tags: vec![],
+                    exclude_clip_ids: vec![],
+                    exclude_source: None,
                 },
                 "test".to_string(),
             )
@@ -1042,8 +1135,16 @@ sys.exit(0)
                             text: format!("句子 {i}"),
                             output_file: format!("{i}.wav"),
                             instruct: None,
+                            voice_clip_id: None,
+                            voice_tags: vec![],
+                            exclude_clip_ids: vec![],
+                            exclude_source: None,
                         })
                         .collect(),
+                    voice_clip_id: None,
+                    voice_tags: vec![],
+                    exclude_clip_ids: vec![],
+                    exclude_source: None,
                 },
                 "test".to_string(),
             )
@@ -1056,6 +1157,176 @@ sys.exit(0)
         assert_eq!(resumed.status, SpeechBatchStatus::Running);
         let cancelled = manager.cancel_batch(&batch.batch_id).unwrap();
         assert_eq!(cancelled.status, SpeechBatchStatus::Cancelled);
+
+        supervisor.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn batch_matches_per_item_and_groups_by_matched_clip() {
+        let tmp = std::env::temp_dir().join(format!("acpm-batch-group-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let event_log = tmp.join("worker_events.jsonl");
+        let mock_bin = write_http_mock_worker(&tmp, &event_log);
+        let supervisor = build_16gb_supervisor(&tmp, mock_bin, 10000);
+        let voices = VoiceStore::open(tmp.join("voices")).unwrap();
+
+        let voice = voices
+            .create_empty_voice("MultiClip".to_string(), Some("zh".to_string()), None)
+            .await
+            .unwrap();
+        let make_wav = |amp: i16| -> Vec<u8> {
+            let num_samples = 24_000usize;
+            let data_bytes = (num_samples * 2) as u32;
+            let mut out = Vec::with_capacity(44 + num_samples * 2);
+            out.extend_from_slice(b"RIFF");
+            out.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            out.extend_from_slice(b"WAVEfmt ");
+            out.extend_from_slice(&16u32.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.extend_from_slice(&24_000u32.to_le_bytes());
+            out.extend_from_slice(&48_000u32.to_le_bytes());
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.extend_from_slice(&16u16.to_le_bytes());
+            out.extend_from_slice(b"data");
+            out.extend_from_slice(&data_bytes.to_le_bytes());
+            for i in 0..num_samples {
+                let s = if (i / 100) % 2 == 0 { amp } else { -amp };
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out
+        };
+        let c_forensic = voices
+            .add_clip_from_bytes(
+                &voice.voice_id,
+                Some("f.wav"),
+                make_wav(1100),
+                crate::voices::NewClipInput {
+                    reference_text: Some("法医在显微镜下检查了骨骼和DNA物证。".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let c_question = voices
+            .add_clip_from_bytes(
+                &voice.voice_id,
+                Some("q.wav"),
+                make_wav(2200),
+                crate::voices::NewClipInput {
+                    reference_text: Some("幕后真凶究竟是谁？为什么现场没有脚印？".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let manager = BatchManager::with_config(
+            supervisor.clone(),
+            voices,
+            BatchConfig {
+                thermal_serious_cooldown: Duration::ZERO,
+                thermal_critical_poll: Duration::from_millis(50),
+            },
+        );
+
+        let out_dir = tmp.join("out");
+        let created = manager
+            .create_batch(
+                CreateSpeechBatchRequest {
+                    model: "qwen3-tts-1.7b".to_string(),
+                    voice: Some(voice.voice_id.clone()),
+                    instruct: None,
+                    reference_audio: None,
+                    reference_text: None,
+                    x_vector_only_mode: false,
+                    speed: None,
+                    output_dir: out_dir.to_string_lossy().into_owned(),
+                    items: vec![
+                        SpeechBatchItemInput {
+                            id: "i1".to_string(),
+                            text: "DNA骨骼显微镜检查".to_string(),
+                            output_file: "1.wav".to_string(),
+                            instruct: None,
+                            voice_clip_id: None,
+                            voice_tags: vec![],
+                            exclude_clip_ids: vec![],
+                            exclude_source: None,
+                        },
+                        SpeechBatchItemInput {
+                            id: "i2".to_string(),
+                            text: "真凶究竟是谁？".to_string(),
+                            output_file: "2.wav".to_string(),
+                            instruct: None,
+                            voice_clip_id: None,
+                            voice_tags: vec![],
+                            exclude_clip_ids: vec![],
+                            exclude_source: None,
+                        },
+                        SpeechBatchItemInput {
+                            id: "i3".to_string(),
+                            text: "法医骨骼物证比对".to_string(),
+                            output_file: "3.wav".to_string(),
+                            instruct: None,
+                            voice_clip_id: None,
+                            voice_tags: vec![],
+                            exclude_clip_ids: vec![],
+                            exclude_source: None,
+                        },
+                    ],
+                    voice_clip_id: None,
+                    voice_tags: vec![],
+                    exclude_clip_ids: vec![],
+                    exclude_source: None,
+                },
+                "test".to_string(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            created.items[0].matched_clip_id.as_deref(),
+            Some(c_forensic.clip.clip_id.as_str())
+        );
+        assert_eq!(
+            created.items[1].matched_clip_id.as_deref(),
+            Some(c_question.clip.clip_id.as_str())
+        );
+        assert_eq!(
+            created.items[2].matched_clip_id.as_deref(),
+            Some(c_forensic.clip.clip_id.as_str())
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let final_state = loop {
+            let st = manager.get_batch(&created.batch_id).unwrap();
+            if st.status == SpeechBatchStatus::Completed {
+                break st;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timeout: {st:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        // Submission order preserved in items array
+        assert_eq!(final_state.items[0].id, "i1");
+        assert_eq!(final_state.items[1].id, "i2");
+        assert_eq!(final_state.items[2].id, "i3");
+        for name in ["1.wav", "2.wav", "3.wav"] {
+            assert!(out_dir.join(name).is_file());
+        }
+
+        // Execution order grouped i1 and i3 (both c_forensic) back-to-back before i2
+        let inputs_order: Vec<String> = std::fs::read_to_string(&event_log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|v| v.get("op").and_then(|s| s.as_str()) == Some("tts_start"))
+            .filter_map(|v| v.get("input").and_then(|s| s.as_str()).map(ToOwned::to_owned))
+            .collect();
+        assert_eq!(
+            inputs_order,
+            vec!["DNA骨骼显微镜检查", "法医骨骼物证比对", "真凶究竟是谁？"]
+        );
 
         supervisor.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&tmp);

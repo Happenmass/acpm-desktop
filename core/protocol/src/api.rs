@@ -73,7 +73,6 @@ pub struct ChatCompletionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x_acpm_timing: Option<TimingMetrics>,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptionRequest {
     pub model: String,
@@ -105,7 +104,6 @@ pub struct TranscriptionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x_acpm_timing: Option<TimingMetrics>,
 }
-
 fn default_asr_stream_model() -> String {
     "qwen3-asr-1.7b".to_string()
 }
@@ -209,6 +207,14 @@ pub struct SpeechRequest {
     pub response_format: Option<String>,
     #[serde(default)]
     pub output_path: Option<String>,
+    #[serde(default)]
+    pub voice_clip_id: Option<String>,
+    #[serde(default)]
+    pub voice_tags: Vec<String>,
+    #[serde(default)]
+    pub exclude_clip_ids: Vec<String>,
+    #[serde(default)]
+    pub exclude_source: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,9 +225,12 @@ pub struct SpeechFileResponse {
     pub duration_ms: i64,
     pub voice_cache_hit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_clip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_clip_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x_acpm_timing: Option<TimingMetrics>,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceProfile {
     pub voice_id: String,
@@ -233,18 +242,254 @@ pub struct VoiceProfile {
     pub duration_ms: i64,
     pub sha256: String,
     pub created_at: String,
+    #[serde(default)]
+    pub clip_count: usize,
+    #[serde(default)]
+    pub total_duration_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_clip_id: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceClip {
+    pub clip_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_text: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_score: Option<f32>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    pub duration_ms: i64,
+    pub sha256: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceDetailResponse {
+    pub voice: VoiceProfile,
+    pub clips: Vec<VoiceClip>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CreateVoiceRequest {
     pub name: String,
-    pub reference_audio: String,
+    #[serde(default)]
+    pub reference_audio: Option<String>,
     #[serde(default)]
     pub reference_text: Option<String>,
+    #[serde(default)]
+    pub match_text: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
     #[serde(default)]
     pub notes: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub quality_score: Option<f32>,
+    #[serde(default)]
+    pub trim_silence: bool,
+    #[serde(default)]
+    pub auto_transcribe: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateVoiceRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub default_clip_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AddVoiceClipItem {
+    pub reference_audio: String,
+    #[serde(default)]
+    pub reference_text: Option<String>,
+    #[serde(default)]
+    pub match_text: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub quality_score: Option<f32>,
+    #[serde(default)]
+    pub trim_silence: bool,
+    #[serde(default)]
+    pub auto_transcribe: bool,
+    #[serde(default)]
+    pub set_default: bool,
+    #[serde(default)]
+    pub update_if_duplicate: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AddVoiceClipsRequest {
+    #[serde(default)]
+    pub clips: Option<Vec<AddVoiceClipItem>>,
+    #[serde(default)]
+    pub reference_audio: Option<String>,
+    #[serde(default)]
+    pub reference_text: Option<String>,
+    #[serde(default)]
+    pub match_text: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub quality_score: Option<f32>,
+    #[serde(default)]
+    pub trim_silence: bool,
+    #[serde(default)]
+    pub auto_transcribe: bool,
+    #[serde(default)]
+    pub set_default: bool,
+    #[serde(default)]
+    pub update_if_duplicate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceImportError {
+    pub item: String,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AddVoiceClipsResponse {
+    pub voice: VoiceProfile,
+    pub added: Vec<VoiceClip>,
+    pub deduplicated: Vec<VoiceClip>,
+    #[serde(default)]
+    pub errors: Vec<VoiceImportError>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UpdateVoiceClipRequest {
+    #[serde(default)]
+    pub reference_text: Option<String>,
+    #[serde(default)]
+    pub match_text: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub quality_score: Option<f32>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub set_default: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportVoiceClipsRequest {
+    #[serde(default)]
+    pub index_path: Option<String>,
+    #[serde(default)]
+    pub dir_path: Option<String>,
+    #[serde(default)]
+    pub base_dir: Option<String>,
+    #[serde(default)]
+    pub trim_silence: bool,
+    #[serde(default)]
+    pub auto_transcribe: bool,
+    #[serde(default)]
+    pub update_if_duplicate: bool,
+    #[serde(default)]
+    pub default_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportVoiceClipsResponse {
+    pub voice: VoiceProfile,
+    pub imported_count: usize,
+    pub deduplicated_count: usize,
+    pub failed_count: usize,
+    pub imported_clip_ids: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<VoiceImportError>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceMatchRequest {
+    pub text: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
+    pub exclude_clip_ids: Vec<String>,
+    #[serde(default)]
+    pub exclude_source: Option<String>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceMatchCandidate {
+    pub clip_id: String,
+    pub score: f32,
+    pub lexical_score: f32,
+    pub structure_score: f32,
+    pub tag_bonus: f32,
+    pub quality_bonus: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_text: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub duration_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoiceMatchResponse {
+    pub voice_id: String,
+    pub fallback_used: bool,
+    pub candidates: Vec<VoiceMatchCandidate>,
 }
 
 fn default_vad_model() -> String {
@@ -275,7 +520,6 @@ pub struct VadResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x_acpm_timing: Option<TimingMetrics>,
 }
-
 fn default_shot_model() -> String {
     "video-shot-transnetv2".to_string()
 }
@@ -331,6 +575,164 @@ pub struct ShotDetectionResponse {
     pub x_acpm_timing: Option<TimingMetrics>,
 }
 
+fn default_segment_model() -> String {
+    "video-seg-sam2.1-large".to_string()
+}
+
+fn default_mask_scale() -> f32 {
+    0.5
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoSegmentJobInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(default)]
+    pub prompt_sec: Option<f64>,
+    #[serde(rename = "box", default)]
+    pub box_coords: Option<[f32; 4]>,
+    #[serde(default)]
+    pub positive_points: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub negative_points: Vec<[f32; 2]>,
+    #[serde(default)]
+    pub output_path: Option<String>,
+    #[serde(default = "default_true")]
+    pub skip_existing: bool,
+    #[serde(default)]
+    pub return_npz_base64: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoSegmentRequest {
+    #[serde(default = "default_segment_model")]
+    pub model: String,
+    pub file_path: String,
+    #[serde(default)]
+    pub crop: Option<String>,
+    #[serde(default)]
+    pub fps: Option<f64>,
+    #[serde(default = "default_mask_scale")]
+    pub mask_scale: f32,
+    pub jobs: Vec<VideoSegmentJobInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoSegmentJobResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub start_frame: usize,
+    pub frame_count: usize,
+    pub prompt_frame_offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+    pub skipped: bool,
+    pub cover_mean: f32,
+    pub cover_min: f32,
+    pub empty_frames: usize,
+    pub decode_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub npz_base64: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VideoSegmentResponse {
+    pub model: String,
+    pub device: String,
+    pub fps: f64,
+    pub mask_width: usize,
+    pub mask_height: usize,
+    pub jobs: Vec<VideoSegmentJobResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x_acpm_timing: Option<TimingMetrics>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeKind {
+    NativeBinary,
+    PythonVenv,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeSetupPhase {
+    #[default]
+    Idle,
+    Installing,
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeStatusInfo {
+    pub id: String,
+    pub display_name: String,
+    pub kind: RuntimeKind,
+    pub ready: bool,
+    pub managed: bool,
+    pub can_setup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uv_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    #[serde(default)]
+    pub packages: BTreeMap<String, String>,
+    pub setup_phase: RuntimeSetupPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimesListResponse {
+    pub runtimes: Vec<RuntimeStatusInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateRuntimeConfigRequest {
+    #[serde(default)]
+    pub executable_path: Option<String>,
+    #[serde(default)]
+    pub clear_override: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelScanCandidate {
+    pub model_id: String,
+    pub display_name: String,
+    pub capability: Capability,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_quant: Option<String>,
+    pub source_label: String,
+    pub already_installed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelScanRequest {
+    #[serde(default)]
+    pub auto_bind: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelScanResponse {
+    pub candidates: Vec<ModelScanCandidate>,
+    #[serde(default)]
+    pub bound_model_ids: Vec<String>,
+}
+
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,7 +750,6 @@ pub struct DiarizationResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub x_acpm_timing: Option<TimingMetrics>,
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeechBatchStatus {
@@ -377,6 +778,14 @@ pub struct SpeechBatchItemInput {
     pub output_file: String,
     #[serde(default)]
     pub instruct: Option<String>,
+    #[serde(default)]
+    pub voice_clip_id: Option<String>,
+    #[serde(default)]
+    pub voice_tags: Vec<String>,
+    #[serde(default)]
+    pub exclude_clip_ids: Vec<String>,
+    #[serde(default)]
+    pub exclude_source: Option<String>,
 }
 
 fn default_tts_model() -> String {
@@ -401,9 +810,17 @@ pub struct CreateSpeechBatchRequest {
     pub speed: Option<f32>,
     pub output_dir: String,
     pub items: Vec<SpeechBatchItemInput>,
+    #[serde(default)]
+    pub voice_clip_id: Option<String>,
+    #[serde(default)]
+    pub voice_tags: Vec<String>,
+    #[serde(default)]
+    pub exclude_clip_ids: Vec<String>,
+    #[serde(default)]
+    pub exclude_source: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeechBatchItemStatus {
     pub id: String,
     pub output_path: String,
@@ -415,10 +832,14 @@ pub struct SpeechBatchItemStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_cache_hit: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_clip_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_clip_score: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeechBatchState {
     pub batch_id: String,
     pub model: String,
@@ -437,6 +858,8 @@ pub struct ModelStatusInfo {
     pub capability: Capability,
     pub display_name: String,
     pub selected_variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
     pub installed: bool,
     pub state: WorkerState,
     pub pin_policy: PinPolicy,
@@ -640,5 +1063,150 @@ mod tests {
         let encoded = serde_json::to_vec(&resp).unwrap();
         let decoded: ShotDetectionResponse = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn multi_clip_voice_dtos_roundtrip_and_backward_compat() {
+        // Legacy VoiceProfile JSON without multi-clip fields still deserializes cleanly.
+        let legacy_profile: VoiceProfile = serde_json::from_str(
+            r#"{
+                "voice_id":"v_abc123",
+                "name":"Legacy",
+                "reference_text":"hello",
+                "language":"zh",
+                "duration_ms":1200,
+                "sha256":"deadbeef",
+                "created_at":"2026-12-01T00:00:00Z"
+            }"#,
+        )
+        .expect("legacy profile deserializes");
+        assert_eq!(legacy_profile.clip_count, 0);
+        assert_eq!(legacy_profile.total_duration_ms, 0);
+        assert!(legacy_profile.tags.is_empty());
+
+        let create_empty: CreateVoiceRequest =
+            serde_json::from_str(r#"{"name":"EmptyVoice"}"#).expect("empty create voice");
+        assert_eq!(create_empty.reference_audio, None);
+        assert!(!create_empty.trim_silence);
+        assert!(!create_empty.auto_transcribe);
+
+        let match_resp = VoiceMatchResponse {
+            voice_id: "v_abc123".to_string(),
+            fallback_used: false,
+            candidates: vec![VoiceMatchCandidate {
+                clip_id: "c_001".to_string(),
+                score: 0.875,
+                lexical_score: 0.9,
+                structure_score: 0.8,
+                tag_bonus: 0.05,
+                quality_bonus: 0.02,
+                reference_text: Some("大家好".to_string()),
+                match_text: Some("大家好".to_string()),
+                tags: vec!["intro".to_string()],
+                style: Some("plain".to_string()),
+                source: Some("ep01".to_string()),
+                duration_ms: 4200,
+            }],
+        };
+        let encoded = serde_json::to_vec(&match_resp).unwrap();
+        let decoded: VoiceMatchResponse = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, match_resp);
+
+        let speech_req: SpeechRequest = serde_json::from_str(
+            r#"{"model":"qwen3-tts-1.7b","input":"测试","voice":"v_abc123","voice_tags":["intro"]}"#,
+        )
+        .expect("speech req with tags");
+        assert_eq!(speech_req.voice_tags, vec!["intro"]);
+        assert_eq!(speech_req.voice_clip_id, None);
+    }
+
+    #[test]
+    fn video_segment_and_runtime_scan_dtos_roundtrip() {
+        let seg_req: VideoSegmentRequest = serde_json::from_str(
+            r#"{
+                "file_path": "/tmp/ep.mp4",
+                "jobs": [
+                    {
+                        "start_sec": 1.2,
+                        "end_sec": 2.4,
+                        "box": [0.1, 0.2, 0.8, 0.9]
+                    }
+                ]
+            }"#,
+        )
+        .expect("default video segment req");
+        assert_eq!(seg_req.model, "video-seg-sam2.1-large");
+        assert!((seg_req.mask_scale - 0.5).abs() < 1e-6);
+        assert_eq!(seg_req.jobs.len(), 1);
+        assert!(seg_req.jobs[0].skip_existing);
+        assert!(!seg_req.jobs[0].return_npz_base64);
+        assert_eq!(seg_req.jobs[0].box_coords, Some([0.1, 0.2, 0.8, 0.9]));
+
+        let seg_resp = VideoSegmentResponse {
+            model: "video-seg-sam2.1-large".to_string(),
+            device: "mps".to_string(),
+            fps: 23.976,
+            mask_width: 960,
+            mask_height: 540,
+            jobs: vec![VideoSegmentJobResult {
+                id: Some("j1".to_string()),
+                start_sec: 1.2,
+                end_sec: 2.4,
+                start_frame: 29,
+                frame_count: 29,
+                prompt_frame_offset: 0,
+                output_path: Some("/tmp/mask.npz".to_string()),
+                skipped: false,
+                cover_mean: 0.125,
+                cover_min: 0.08,
+                empty_frames: 0,
+                decode_ms: 420.5,
+                npz_base64: None,
+            }],
+            x_acpm_timing: None,
+        };
+        let encoded = serde_json::to_vec(&seg_resp).unwrap();
+        let decoded: VideoSegmentResponse = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, seg_resp);
+
+        let mut pkgs = BTreeMap::new();
+        pkgs.insert("torch".to_string(), "2.9.0".to_string());
+        pkgs.insert("transformers".to_string(), "4.57.0".to_string());
+        let rt_status = RuntimeStatusInfo {
+            id: "python-torch".to_string(),
+            display_name: "Python PyTorch (MPS / CUDA)".to_string(),
+            kind: RuntimeKind::PythonVenv,
+            ready: true,
+            managed: true,
+            can_setup: true,
+            executable_path: Some("/tmp/venvs/python-torch/bin/python".to_string()),
+            executable_override: None,
+            managed_dir: Some("/tmp/venvs/python-torch".to_string()),
+            uv_path: Some("/opt/homebrew/bin/uv".to_string()),
+            device: Some("mps".to_string()),
+            packages: pkgs,
+            setup_phase: RuntimeSetupPhase::Ready,
+            setup_message: None,
+            error: None,
+        };
+        let rt_round: RuntimeStatusInfo =
+            serde_json::from_slice(&serde_json::to_vec(&rt_status).unwrap()).unwrap();
+        assert_eq!(rt_round, rt_status);
+
+        let scan_resp = ModelScanResponse {
+            candidates: vec![ModelScanCandidate {
+                model_id: "video-seg-sam2.1-large".to_string(),
+                display_name: "SAM 2.1".to_string(),
+                capability: Capability::Segment,
+                path: "/tmp/sam2".to_string(),
+                detected_quant: Some("fp32".to_string()),
+                source_label: "HuggingFace 标准缓存".to_string(),
+                already_installed: true,
+            }],
+            bound_model_ids: vec![],
+        };
+        let scan_round: ModelScanResponse =
+            serde_json::from_slice(&serde_json::to_vec(&scan_resp).unwrap()).unwrap();
+        assert_eq!(scan_round, scan_resp);
     }
 }
