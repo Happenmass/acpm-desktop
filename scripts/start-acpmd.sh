@@ -36,6 +36,7 @@ fi
 
 LLM_DIR="${ACPM_LLM_DIR:-$HOME/.cache/codex/models/yanmo-polish/2026-11-23/qwen35-4b-v6-mlx8}"
 ASR_DIR="${ACPM_ASR_DIR:-$HOME/.cache/huggingface/hub/models--mlx-community--Qwen3-ASR-1.7B-8bit/snapshots/a8379a2e2f9e313c9292cdf1af4055ab56d50d55}"
+SENSEVOICE_DIR="${ACPM_SENSEVOICE_DIR:-$HOME/.cache/codex/models/sherpa-onnx/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17}"
 TTS_DIR="${ACPM_TTS_DIR:-$HOME/.cache/huggingface/local-models/mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16}"
 VAD_DIR="${ACPM_VAD_DIR:-$ROOT_DIR/.cache/sherpa-onnx/models/speech-vad-pyannote}"
 
@@ -52,6 +53,9 @@ if [[ -d "$LLM_DIR" ]]; then
 fi
 if [[ -d "$ASR_DIR" ]]; then
   ARGS+=(--model-path "qwen3-asr-1.7b=$ASR_DIR")
+fi
+if [[ -d "$SENSEVOICE_DIR" ]]; then
+  ARGS+=(--model-path "sensevoice-small=$SENSEVOICE_DIR")
 fi
 if [[ -d "$TTS_DIR" ]]; then
   ARGS+=(--model-path "qwen3-tts-1.7b=$TTS_DIR")

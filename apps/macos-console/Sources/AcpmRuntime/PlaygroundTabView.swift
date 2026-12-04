@@ -222,7 +222,7 @@ struct PlaygroundTabView: View {
             GlassCard(tint: audioDropTargeted ? AcpmTheme.brandCyan : nil) {
                 VStack(alignment: .leading, spacing: AcpmTheme.Spacing.m) {
                     HStack {
-                        Label("拖入音频文件至此卡片，执行 CPU VAD 人声切分与 MLX ASR 转写", systemImage: "waveform.and.mic")
+                        Label("拖入音频文件至此卡片，执行 CPU VAD 人声切分与本地 ASR 转写", systemImage: "waveform.and.mic")
                             .font(.subheadline.weight(.semibold))
                         Spacer()
                         if !asrModels.isEmpty {

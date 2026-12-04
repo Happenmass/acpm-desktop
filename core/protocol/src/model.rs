@@ -55,6 +55,8 @@ pub struct ModelFeatures {
     #[serde(default)]
     pub supports_voice_clone: bool,
     #[serde(default)]
+    pub supports_streaming: bool,
+    #[serde(default)]
     pub sample_rate_hz: Option<u32>,
 }
 

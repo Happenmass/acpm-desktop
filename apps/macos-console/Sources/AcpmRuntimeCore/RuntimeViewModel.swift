@@ -437,6 +437,19 @@ public final class RuntimeViewModel {
             self.config = nextConfig
             self.runtimes = nextRuntimes
 
+            let installedAsr = nextModels.filter { $0.capability == "asr" && $0.installed }
+            if !installedAsr.isEmpty && !installedAsr.contains(where: { $0.id == playgroundSelectedAsrId }) {
+                let nonCpu = installedAsr.filter {
+                    !($0.selectedVariant?.localizedCaseInsensitiveContains("cpu") ?? false)
+                }
+                if let preferred = nonCpu.first(where: { $0.id.contains("1.7b") })
+                    ?? nonCpu.first
+                    ?? installedAsr.first
+                {
+                    playgroundSelectedAsrId = preferred.id
+                }
+            }
+
             if playgroundSelectedVoiceId.isEmpty, let firstVoice = nextVoices.first {
                 playgroundSelectedVoiceId = firstVoice.voiceId
             } else if !playgroundSelectedVoiceId.isEmpty,

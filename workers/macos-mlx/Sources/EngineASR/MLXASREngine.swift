@@ -436,12 +436,16 @@ public actor MLXASREngine: ASREngine {
     }
 
     public func trimCaches() async {
-        cancelActiveStream()
+        // Never kill an active interactive ASR stream when acpmd trims caches on Warn memory pressure.
+        if activeStream == nil {
+            model?.clearPrefixCache()
+        }
         Memory.clearCache()
     }
 
     public func unload() async {
         cancelActiveStream()
+        model?.clearPrefixCache()
         model = nil
         loadedDirectory = nil
         Memory.clearCache()

@@ -63,6 +63,8 @@ pub fn detect_quant_from_dir(dir: &Path) -> Option<String> {
         Some("8bit".to_string())
     } else if name_lower.contains("4bit") || name_lower.contains("mlx4") {
         Some("4bit".to_string())
+    } else if dir.join("model.int8.onnx").is_file() || name_lower.contains("int8") {
+        Some("int8".to_string())
     } else {
         None
     }
@@ -779,6 +781,14 @@ mod tests {
         std::fs::create_dir_all(&vad).unwrap();
         std::fs::write(vad.join("segmentation.onnx"), b"vad").unwrap();
 
+        // 6. SenseVoice CPU ASR in Codex cache
+        let sv = home_dir.join(
+            ".cache/codex/models/sherpa-onnx/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17",
+        );
+        std::fs::create_dir_all(&sv).unwrap();
+        std::fs::write(sv.join("model.int8.onnx"), b"onnx").unwrap();
+        std::fs::write(sv.join("tokens.txt"), b"<blk> 0\n").unwrap();
+
         let registry = ModelRegistry::embedded_default().unwrap();
         let found = scan_local_models(
             &registry,
@@ -798,6 +808,9 @@ mod tests {
         assert!(find_id("video-shot-transnetv2").is_some());
         assert!(find_id("video-seg-sam2.1-large").is_some());
         assert_eq!(find_id("speech-vad-pyannote").unwrap().source_label, "随应用内置");
+        let sv_cand = find_id("sensevoice-small").expect("sensevoice-small should be scanned");
+        assert_eq!(sv_cand.detected_quant.as_deref(), Some("int8"));
+        assert_eq!(sv_cand.source_label, "本地 Codex 缓存");
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -320,7 +320,7 @@ impl RuntimeRegistry {
                 }
                 Some(RuntimeStatusInfo {
                     id: RUNTIME_ONNX_CPU.to_string(),
-                    display_name: "ONNX Runtime CPU Worker (VAD / Shot)".to_string(),
+                    display_name: "ONNX Runtime CPU Worker (VAD / ASR / Shot)".to_string(),
                     kind: RuntimeKind::NativeBinary,
                     ready,
                     managed: true,

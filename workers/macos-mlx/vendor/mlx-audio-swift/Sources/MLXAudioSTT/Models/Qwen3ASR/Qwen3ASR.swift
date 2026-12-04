@@ -942,6 +942,15 @@ public class Qwen3ASRModel: Module {
     /// Sample rate expected by the model (16kHz).
     public let sampleRate: Int = 16000
 
+    private struct PromptPrefixCacheEntry {
+        let context: String
+        let prefixIds: [Int32]
+        let cache: [KVCacheSimple]
+    }
+
+    private let prefixCacheLock = NSLock()
+    private var prefixCacheEntries: [PromptPrefixCacheEntry] = []
+
     public init(_ config: Qwen3ASRConfig) {
         self.config = config
 
@@ -1212,6 +1221,157 @@ public class Qwen3ASRModel: Module {
         }
     }
 
+    public func clearPrefixCache() {
+        prefixCacheLock.withLock {
+            prefixCacheEntries.removeAll()
+        }
+    }
+
+    private func cachedOrBuildPromptPrefix(
+        context: String,
+        fullTokenIds: [Int32],
+        tokenizer: any Tokenizers.Tokenizer
+    ) -> ([KVCache], Int)? {
+        guard !context.isEmpty else { return nil }
+        let prefixText = "<|im_start|>system\n\(context)<|im_end|>\n<|im_start|>user\n<|audio_start|>"
+        let prefixIds = tokenizer.encode(text: prefixText).map { Int32($0) }
+        guard prefixIds.count >= 4,
+              fullTokenIds.count > prefixIds.count,
+              fullTokenIds.starts(with: prefixIds)
+        else {
+            return nil
+        }
+
+        let existing: [KVCacheSimple]? = prefixCacheLock.withLock {
+            if let idx = prefixCacheEntries.firstIndex(where: { $0.context == context && $0.prefixIds == prefixIds }) {
+                let entry = prefixCacheEntries.remove(at: idx)
+                prefixCacheEntries.append(entry)
+                return entry.cache
+            }
+            return nil
+        }
+
+        let sourceCache: [KVCacheSimple]
+        if let existing {
+            sourceCache = existing
+        } else {
+            let built: [KVCacheSimple] = (0..<config.textConfig.numHiddenLayers).map { _ in KVCacheSimple() }
+            let prefixArr = MLXArray(prefixIds).expandedDimensions(axis: 0)
+            let logits = callAsFunction(inputIds: prefixArr, cache: built)
+            eval(logits)
+            eval(built.flatMap { $0.innerState() })
+            Stream.defaultStream.synchronize()
+            prefixCacheLock.withLock {
+                prefixCacheEntries.removeAll { $0.context == context }
+                if prefixCacheEntries.count >= 2 {
+                    prefixCacheEntries.removeFirst()
+                }
+                prefixCacheEntries.append(PromptPrefixCacheEntry(context: context, prefixIds: prefixIds, cache: built))
+            }
+            sourceCache = built
+        }
+
+        let cloned: [KVCache] = sourceCache.map { src in
+            let copy = KVCacheSimple()
+            let srcState = src.state
+            if !srcState.isEmpty {
+                copy.state = srcState
+            }
+            return copy
+        }
+        return (cloned, prefixIds.count)
+    }
+
+    public func prefillPromptWithPrefixCache(
+        audioFeatures: MLXArray,
+        context: String = "",
+        language: String? = nil,
+        prefillStepSize: Int = 2048
+    ) -> (logits: MLXArray, cache: [KVCache], promptTokenCount: Int) {
+        guard let tokenizer = tokenizer else {
+            fatalError("Tokenizer not loaded")
+        }
+
+        let numAudioTokens = audioFeatures.dim(0)
+        let prompt = buildPromptText(
+            numAudioTokens: numAudioTokens,
+            context: context,
+            language: language
+        )
+        let fullTokenList = tokenizer.encode(text: prompt).map { Int32($0) }
+        let inputIds = MLXArray(fullTokenList).expandedDimensions(axis: 0)
+        let totalTokens = inputIds.dim(1)
+
+        if let (workingCache, prefixLen) = cachedOrBuildPromptPrefix(
+            context: context,
+            fullTokenIds: fullTokenList,
+            tokenizer: tokenizer
+        ) {
+            let suffixIds = inputIds[0..., prefixLen..<totalTokens]
+            let suffixEmbeds = model.embedTokens(suffixIds)
+            let mergedSuffixEmbeds = mergeAudioFeatures(
+                inputsEmbeds: suffixEmbeds,
+                audioFeatures: audioFeatures.asType(suffixEmbeds.dtype),
+                inputIds: suffixIds
+            )
+            let suffixTotal = suffixIds.dim(1)
+            var processed = 0
+            while suffixTotal - processed > 1 {
+                let remaining = (suffixTotal - processed) - 1
+                let n = min(prefillStepSize, remaining)
+                let chunkIds = suffixIds[0..., processed..<(processed + n)]
+                let chunkEmbeds = mergedSuffixEmbeds[0..., processed..<(processed + n), 0...]
+                let chunkLogits = callAsFunction(
+                    inputIds: chunkIds,
+                    inputEmbeddings: chunkEmbeds,
+                    cache: workingCache
+                )
+                eval(chunkLogits)
+                Memory.clearCache()
+                processed += n
+            }
+            let lastIds = suffixIds[0..., processed..<suffixTotal]
+            let lastEmbeds = mergedSuffixEmbeds[0..., processed..<suffixTotal, 0...]
+            let firstLogits = callAsFunction(
+                inputIds: lastIds,
+                inputEmbeddings: lastEmbeds,
+                cache: workingCache
+            )
+            return (firstLogits, workingCache, totalTokens)
+        }
+
+        let embeds = model.embedTokens(inputIds)
+        let inputsEmbeds = mergeAudioFeatures(
+            inputsEmbeds: embeds,
+            audioFeatures: audioFeatures.asType(embeds.dtype),
+            inputIds: inputIds
+        )
+        let cache = makeCache()
+        var processedTokens = 0
+        while totalTokens - processedTokens > 1 {
+            let remaining = (totalTokens - processedTokens) - 1
+            let n = min(prefillStepSize, remaining)
+            let chunkIds = inputIds[0..., processedTokens..<(processedTokens + n)]
+            let chunkEmbeds = inputsEmbeds[0..., processedTokens..<(processedTokens + n), 0...]
+            let chunkLogits = callAsFunction(
+                inputIds: chunkIds,
+                inputEmbeddings: chunkEmbeds,
+                cache: cache
+            )
+            eval(chunkLogits)
+            Memory.clearCache()
+            processedTokens += n
+        }
+        let lastIds = inputIds[0..., processedTokens..<totalTokens]
+        let lastEmbeds = inputsEmbeds[0..., processedTokens..<totalTokens, 0...]
+        let firstLogits = callAsFunction(
+            inputIds: lastIds,
+            inputEmbeddings: lastEmbeds,
+            cache: cache
+        )
+        return (firstLogits, cache, totalTokens)
+    }
+
     // MARK: - Single Chunk Generation (internal)
 
     private func generateSingleChunk(
@@ -1230,52 +1390,19 @@ public class Qwen3ASRModel: Module {
         let eosTokenIds = [151645, 151643]
         let prefillStepSize = 2048
 
-        let (inputFeatures, featureAttentionMask, numAudioTokens) = preprocessAudio(audio)
-        let inputIds = buildPrompt(
-            numAudioTokens: numAudioTokens,
-            context: context,
-            language: language
-        )
-        let promptTokenCount = inputIds.dim(1)
-
+        let (inputFeatures, featureAttentionMask, _) = preprocessAudio(audio)
         let audioFeatures = getAudioFeatures(inputFeatures, featureAttentionMask: featureAttentionMask)
         eval(audioFeatures)
 
-        let embeds = model.embedTokens(inputIds)
-        let inputsEmbeds = mergeAudioFeatures(
-            inputsEmbeds: embeds,
-            audioFeatures: audioFeatures.asType(embeds.dtype),
-            inputIds: inputIds
+        let prefill = prefillPromptWithPrefixCache(
+            audioFeatures: audioFeatures,
+            context: context,
+            language: language,
+            prefillStepSize: prefillStepSize
         )
-
-        let cache = makeCache()
-
-        // Chunked prefill (mlx-lm.generate_step pattern): keeps lazy graph small,
-        // materializes cache state between chunks, frees intermediate buffers.
-        let totalTokens = inputIds.dim(1)
-        var processedTokens = 0
-        while totalTokens - processedTokens > 1 {
-            let remaining = (totalTokens - processedTokens) - 1
-            let n = min(prefillStepSize, remaining)
-            let chunkIds = inputIds[0..., processedTokens..<(processedTokens + n)]
-            let chunkEmbeds = inputsEmbeds[0..., processedTokens..<(processedTokens + n), 0...]
-            let chunkLogits = callAsFunction(
-                inputIds: chunkIds,
-                inputEmbeddings: chunkEmbeds,
-                cache: cache
-            )
-            eval(chunkLogits)
-            Memory.clearCache()
-            processedTokens += n
-        }
-
-        let lastIds = inputIds[0..., processedTokens..<totalTokens]
-        let lastEmbeds = inputsEmbeds[0..., processedTokens..<totalTokens, 0...]
-        let firstLogits = callAsFunction(
-            inputIds: lastIds,
-            inputEmbeddings: lastEmbeds,
-            cache: cache
-        )
+        let firstLogits = prefill.logits
+        let cache = prefill.cache
+        let promptTokenCount = prefill.promptTokenCount
 
         var firstLast = firstLogits[0..., -1, 0...]
         if temperature > 0 {

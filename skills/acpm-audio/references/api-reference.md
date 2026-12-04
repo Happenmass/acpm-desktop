@@ -29,6 +29,7 @@ Reference for direct HTTP/Multipart/SDK integration alongside [SKILL.md](../SKIL
 | --- | --- | --- | --- |
 | `qwen3-asr-0.6b` | `asr` | `MLXAudioSTT` | Lightweight multilingual ASR (requires MLX format weights, not raw PyTorch `-hf`) |
 | `qwen3-asr-1.7b` | `asr` | `MLXAudioSTT` | High-accuracy Chinese/English/dialect ASR |
+| `sensevoice-small` | `asr` | `onnxruntime` (CPU) | CPU ONNX multilingual ASR (`zh`/`yue`/`en`/`ja`/`ko`, int8); zero GPU/MLX memory usage; offline `POST /v1/audio/transcriptions` only (streaming returns `501 STREAMING_NOT_SUPPORTED`) |
 | `qwen3-tts-0.6b` | `tts` | `MLXAudioTTS` | Lightweight zero-shot voice cloning & TTS |
 | `qwen3-tts-1.7b` | `tts` | `MLXAudioTTS` | High-quality cloning (`Base`) or instruction style (`VoiceDesign`) |
 | `speech-vad-pyannote` | `vad` | `sherpa-onnx` (CPU) | Pyannote Segmentation 3.0 bundled inside `AcpmRuntime.app` |

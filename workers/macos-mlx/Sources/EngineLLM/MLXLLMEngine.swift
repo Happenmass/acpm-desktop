@@ -58,20 +58,17 @@ private struct TransformersTokenizerLoader: MLXLMCommon.TokenizerLoader {
 
 private final class PrefixCacheEntry {
     let key: String
-    let systemPrompt: String
     let enableThinking: Bool
     let prefixTokens: [Int]
     let cache: [KVCache]
 
     init(
         key: String,
-        systemPrompt: String,
         enableThinking: Bool,
         prefixTokens: [Int],
         cache: [KVCache]
     ) {
         self.key = key
-        self.systemPrompt = systemPrompt
         self.enableThinking = enableThinking
         self.prefixTokens = prefixTokens
         self.cache = cache
@@ -122,10 +119,41 @@ public actor MLXLLMEngine: LLMEngine {
     private let prefixCacheBox: PrefixCacheBox
     private let maxCacheSlots: Int
 
-    public init(modelId: String, maxCacheSlots: Int = 4) {
+    public init(modelId: String, maxCacheSlots: Int = 6) {
         self.modelId = modelId
         self.maxCacheSlots = max(1, maxCacheSlots)
         self.prefixCacheBox = PrefixCacheBox(maxSlots: self.maxCacheSlots)
+    }
+
+    private static func internalCacheKey(_ cacheKey: String, enableThinking: Bool) -> String {
+        "\(cacheKey)\u{0}\(enableThinking ? "1" : "0")"
+    }
+
+    private static func runPrefill(
+        model: any LanguageModel,
+        tokens: [Int],
+        into cache: [KVCache],
+        params: GenerateParameters
+    ) throws {
+        guard !tokens.isEmpty else { return }
+        let prefixInput = LMInput(tokens: MLXArray(tokens))
+        let prep = try model.prepare(
+            prefixInput,
+            cache: cache,
+            state: nil,
+            prefill: params.prefill
+        )
+        if case .tokens(let remaining) = prep {
+            _ = withPreparedCache(cache, lengths: remaining.sequenceLengths) {
+                model.nextTokenLogits(
+                    remaining[text: .newAxis],
+                    cache: cache,
+                    state: nil
+                )
+            }
+        }
+        eval(cache)
+        Stream.defaultStream.synchronize()
     }
 
     public func load(from directory: URL) async throws -> Double {
@@ -198,13 +226,9 @@ public actor MLXLLMEngine: LLMEngine {
             var input = LMInput(tokens: MLXArray(fullTokens))
             var kvCacheHit = false
 
-            if let cacheKey = request.promptCacheKey,
-               !cacheKey.isEmpty,
-               let sysPrompt = request.systemPrompt,
-               !sysPrompt.isEmpty
-            {
-                if let cached = box.get(cacheKey),
-                   cached.systemPrompt == sysPrompt,
+            if let cacheKey = request.promptCacheKey, !cacheKey.isEmpty {
+                let scopedKey = Self.internalCacheKey(cacheKey, enableThinking: request.enableThinking)
+                if let cached = box.get(scopedKey),
                    cached.enableThinking == request.enableThinking,
                    fullTokens.starts(with: cached.prefixTokens),
                    fullTokens.count > cached.prefixTokens.count
@@ -213,36 +237,21 @@ public actor MLXLLMEngine: LLMEngine {
                     let suffix = Array(fullTokens[cached.prefixTokens.count...])
                     input = LMInput(tokens: MLXArray(suffix))
                     kvCacheHit = true
-                } else if let prefixTokens = Self.resolveSystemPrefixTokens(
-                    systemPrompt: sysPrompt,
-                    enableThinking: request.enableThinking,
-                    fullTokens: fullTokens,
-                    tokenizer: context.tokenizer
-                ) {
+                } else if let sysPrompt = request.systemPrompt,
+                          !sysPrompt.isEmpty,
+                          let prefixTokens = Self.resolveSystemPrefixTokens(
+                              systemPrompt: sysPrompt,
+                              enableThinking: request.enableThinking,
+                              fullTokens: fullTokens,
+                              tokenizer: context.tokenizer
+                          )
+                {
                     let prefixCache = try context.model.newCache(parameters: params)
-                    let prefixInput = LMInput(tokens: MLXArray(prefixTokens))
-                    let prep = try context.model.prepare(
-                        prefixInput,
-                        cache: prefixCache,
-                        state: nil,
-                        prefill: params.prefill
-                    )
-                    if case .tokens(let remaining) = prep {
-                        _ = withPreparedCache(prefixCache, lengths: remaining.sequenceLengths) {
-                            context.model.nextTokenLogits(
-                                remaining[text: .newAxis],
-                                cache: prefixCache,
-                                state: nil
-                            )
-                        }
-                    }
-                    eval(prefixCache)
-                    Stream.defaultStream.synchronize()
+                    try Self.runPrefill(model: context.model, tokens: prefixTokens, into: prefixCache, params: params)
 
                     box.put(
                         PrefixCacheEntry(
-                            key: cacheKey,
-                            systemPrompt: sysPrompt,
+                            key: scopedKey,
                             enableThinking: request.enableThinking,
                             prefixTokens: prefixTokens,
                             cache: prefixCache
@@ -350,6 +359,98 @@ public actor MLXLLMEngine: LLMEngine {
         }
     }
 
+    public func prefillPrefix(
+        systemPrompt: String?,
+        userPrefix: String,
+        promptCacheKey: String,
+        baseCacheKey: String?,
+        enableThinking: Bool
+    ) async throws -> LLMPrefillResult {
+        guard let container else {
+            throw EngineSkeletonError.notWiredForPhase0("LLM engine not loaded")
+        }
+        let cleanKey = promptCacheKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else {
+            throw EngineSkeletonError.notWiredForPhase0("Missing promptCacheKey")
+        }
+        let box = self.prefixCacheBox
+        let startNs = DispatchTime.now().uptimeNanoseconds
+
+        return try await container.perform { context in
+            guard let prefixTokens = Self.resolveUserPrefixTokens(
+                systemPrompt: systemPrompt,
+                userPrefix: userPrefix,
+                enableThinking: enableThinking,
+                tokenizer: context.tokenizer
+            ) else {
+                return LLMPrefillResult(prefixTokens: 0, kvCacheHit: false, prefillMs: 0.0)
+            }
+
+            let scopedKey = Self.internalCacheKey(cleanKey, enableThinking: enableThinking)
+            if let existing = box.get(scopedKey),
+               existing.enableThinking == enableThinking,
+               existing.prefixTokens == prefixTokens
+            {
+                let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+                return LLMPrefillResult(
+                    prefixTokens: prefixTokens.count,
+                    kvCacheHit: true,
+                    prefillMs: elapsedMs
+                )
+            }
+
+            let params = GenerateParameters(maxTokens: 1, temperature: 0.0, topP: 1.0)
+            var baseEntry: PrefixCacheEntry? = nil
+            if let existing = box.get(scopedKey),
+               existing.enableThinking == enableThinking,
+               prefixTokens.starts(with: existing.prefixTokens),
+               prefixTokens.count > existing.prefixTokens.count
+            {
+                baseEntry = existing
+            } else if let baseKey = baseCacheKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !baseKey.isEmpty
+            {
+                let scopedBase = Self.internalCacheKey(baseKey, enableThinking: enableThinking)
+                if let candidate = box.get(scopedBase),
+                   candidate.enableThinking == enableThinking,
+                   prefixTokens.starts(with: candidate.prefixTokens),
+                   prefixTokens.count > candidate.prefixTokens.count
+                {
+                    baseEntry = candidate
+                }
+            }
+
+            let workingCache: [KVCache]
+            let tokensToPrefill: [Int]
+            let reusedBase: Bool
+            if let base = baseEntry {
+                workingCache = base.cache.map { $0.copy() }
+                tokensToPrefill = Array(prefixTokens[base.prefixTokens.count...])
+                reusedBase = true
+            } else {
+                workingCache = try context.model.newCache(parameters: params)
+                tokensToPrefill = prefixTokens
+                reusedBase = false
+            }
+
+            try Self.runPrefill(model: context.model, tokens: tokensToPrefill, into: workingCache, params: params)
+            box.put(
+                PrefixCacheEntry(
+                    key: scopedKey,
+                    enableThinking: enableThinking,
+                    prefixTokens: prefixTokens,
+                    cache: workingCache
+                )
+            )
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
+            return LLMPrefillResult(
+                prefixTokens: prefixTokens.count,
+                kvCacheHit: reusedBase,
+                prefillMs: elapsedMs
+            )
+        }
+    }
+
     public func trimCaches() async {
         if let container {
             let box = self.prefixCacheBox
@@ -438,6 +539,44 @@ public actor MLXLLMEngine: LLMEngine {
             return nil
         }
         return prefix
+    }
+
+    private static func resolveUserPrefixTokens(
+        systemPrompt: String?,
+        userPrefix: String,
+        enableThinking: Bool,
+        tokenizer: any MLXLMCommon.Tokenizer
+    ) -> [Int]? {
+        let probes = [
+            "alpha_probe_1",
+            "zeta_probe_9",
+            "{\"probe\":1}",
+            "中文探针",
+        ]
+        var probeTokenLists: [[Int]] = []
+        probeTokenLists.reserveCapacity(probes.count)
+        for probe in probes {
+            let msgs = buildMessages(systemPrompt: systemPrompt, userPrompt: userPrefix + probe)
+            guard let tokens = try? tokenizer.applyChatTemplate(
+                messages: msgs,
+                tools: nil,
+                additionalContext: ["enable_thinking": enableThinking]
+            ) else {
+                return nil
+            }
+            probeTokenLists.append(tokens)
+        }
+        guard var commonCount = probeTokenLists.first?.count else {
+            return nil
+        }
+        let first = probeTokenLists[0]
+        for list in probeTokenLists.dropFirst() {
+            commonCount = min(commonCount, zip(first, list).prefix(while: { $0 == $1 }).count)
+        }
+        guard commonCount >= 4 else {
+            return nil
+        }
+        return Array(first.prefix(commonCount))
     }
 
     private static func buildStopTokenIds(

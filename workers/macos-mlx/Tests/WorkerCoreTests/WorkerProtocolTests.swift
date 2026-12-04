@@ -227,6 +227,26 @@ struct WorkerProtocolTests {
         let (closeStatus, closeBody) = try await post("/v1/audio/transcriptions/stream/close", json: ["session_id": "s-http-1"])
         #expect(closeStatus == 200)
         #expect(closeBody["status"] as? String == "closed")
+
+        let (prefillStatus, prefillBody) = try await post("/v1/chat/prefill", json: [
+            "model": "yanmo-correct-4b-cot",
+            "prompt_cache_key": "yanmo-polish-live",
+            "base_cache_key": "yanmo-polish",
+            "enable_thinking": false,
+            "messages": [
+                ["role": "system", "content": "sys"],
+                ["role": "user", "content": "{\"INSTRUCTION\":\"\","],
+            ],
+        ])
+        #expect(prefillStatus == 200)
+        #expect(prefillBody["prefix_tokens"] as? Int == 42)
+        #expect(prefillBody["kv_cache_hit"] as? Bool == true)
+
+        let (prefillBadStatus, _) = try await post("/v1/chat/prefill", json: [
+            "prompt_cache_key": " ",
+            "messages": [["role": "user", "content": "x"]],
+        ])
+        #expect(prefillBadStatus == 400)
     }
 }
 
@@ -235,6 +255,14 @@ private final class MockStreamWorkerDelegate: WorkerServerDelegate, @unchecked S
     func loadedModelsInfo() async -> [[String: Any]] { [] }
     func generateChat(_ request: HTTPChatRequest) async throws -> HTTPChatResponse {
         throw WorkerHTTPError.engineUnavailable("unused")
+    }
+    func prefillChat(_ request: HTTPChatPrefillRequest) async throws -> HTTPChatPrefillResponse {
+        HTTPChatPrefillResponse(
+            model: request.model ?? "yanmo-correct-4b-cot",
+            prefixTokens: 42,
+            kvCacheHit: !request.enableThinking && request.baseCacheKey == "yanmo-polish",
+            prefillMs: 3.5
+        )
     }
     func transcribeAudio(_ request: HTTPASRRequest) async throws -> ASRTranscriptionResult {
         throw WorkerHTTPError.engineUnavailable("unused")

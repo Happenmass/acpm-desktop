@@ -1,20 +1,21 @@
 ---
 name: acpm-audio
 description: >-
-  Local Apple Silicon ASR (speech-to-text, transcription, SRT subtitles), TTS (speech synthesis,
-  voiceover, zero-shot voice cloning, voice library, preemptible batch dubbing), CPU Pyannote 3.0 VAD,
-  CPU ONNX TransNetV2 video shot boundary detection, and SAM 2.1 video object segmentation & tracking
-  via AcpmRuntime (acpmd / AcpmRuntime.app).
+  Local Apple Silicon & CPU ONNX ASR (speech-to-text, transcription, SRT subtitles; MLX Qwen3-ASR &
+  CPU ONNX SenseVoice-Small offline ASR), TTS (speech synthesis, voiceover, zero-shot voice cloning,
+  voice library, preemptible batch dubbing), CPU Pyannote 3.0 VAD, CPU ONNX TransNetV2 video shot
+  boundary detection, and SAM 2.1 video object segmentation & tracking via AcpmRuntime (acpmd /
+  AcpmRuntime.app).
   Use when the user asks to transcribe audio or video, generate subtitles, synthesize speech or voiceovers,
   clone voices, register reusable voice profiles, batch-dub scripts locally without cloud APIs,
   detect speech timestamps, detect video shot cuts / scene boundaries, or run SAM 2.1 video mask tracking.
-  当用户需要本地语音转文字（ASR）、音频/视频提取字幕（SRT）、文本转语音配音（TTS）、零样本音色克隆、
+  当用户需要本地语音转文字（ASR / CPU 离线 SenseVoice-Small 语音识别）、音频/视频提取字幕（SRT）、文本转语音配音（TTS）、零样本音色克隆、
   管理复用音色库、批量有声配音、人声活动检测（VAD）、视频分镜切点检测（TransNetV2）或 SAM 2.1 视频目标分割跟踪时使用本技能。
 ---
 
 # AcpmRuntime Media Skill (`acpm-audio`)
 
-Run local Apple Silicon MLX **ASR**, **TTS** (with zero-shot voice cloning & reusable voice library), preemptible **batch dubbing**, built-in **CPU Pyannote 3.0 VAD**, and **CPU ONNX TransNetV2 shot boundary detection** through [scripts/acpm_audio.py](./scripts/acpm_audio.py) (zero third-party Python dependencies).
+Run local Apple Silicon MLX & CPU ONNX **ASR** (Qwen3-ASR / SenseVoice-Small), **TTS** (with zero-shot voice cloning & reusable voice library), preemptible **batch dubbing**, built-in **CPU Pyannote 3.0 VAD**, and **CPU ONNX TransNetV2 shot boundary detection** through [scripts/acpm_audio.py](./scripts/acpm_audio.py) (zero third-party Python dependencies).
 
 ## 1. Preflight & Connection
 
@@ -48,11 +49,15 @@ python3 ~/.agents/skills/acpm-audio/scripts/acpm_audio.py status
 
 ### A. Audio / Video Transcription & Subtitles (ASR)
 
-`acpm_audio.py asr` automatically picks a warm native MLX ASR model (`qwen3-asr-1.7b` or `qwen3-asr-0.6b`) unless `--model` is specified, and runs CPU VAD segmentation by default so audio > 28s does not degrade.
+`acpm_audio.py asr` automatically picks a native MLX ASR model (`qwen3-asr-1.7b` or `qwen3-asr-0.6b`) unless `--model` is specified, and runs CPU VAD segmentation by default so audio > 28s does not degrade. To run offline speech recognition purely on CPU ONNX without touching GPU/unified MLX memory, pass `--model sensevoice-small` (offline `POST /v1/audio/transcriptions` only; streaming `/stream/*` returns `501 STREAMING_NOT_SUPPORTED`).
 
 ```bash
 # Plain text transcription (auto language detection)
 python3 ~/.agents/skills/acpm-audio/scripts/acpm_audio.py asr /path/to/recording.m4a
+
+# CPU ONNX alternative ASR (SenseVoice-Small int8, zero GPU memory)
+python3 ~/.agents/skills/acpm-audio/scripts/acpm_audio.py asr /path/to/recording.m4a \
+  --model sensevoice-small
 
 # Generate SRT subtitles from an MP4 video
 python3 ~/.agents/skills/acpm-audio/scripts/acpm_audio.py asr /path/to/video.mp4 \

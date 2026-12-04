@@ -14,6 +14,7 @@ public protocol WorkerServerDelegate: Sendable {
         _ request: HTTPChatRequest,
         onEvent: @Sendable (LLMStreamEvent) -> Bool
     ) async throws -> HTTPChatResponse
+    func prefillChat(_ request: HTTPChatPrefillRequest) async throws -> HTTPChatPrefillResponse
     func transcribeAudio(_ request: HTTPASRRequest) async throws -> ASRTranscriptionResult
     func startASRStream(model: String?, language: String?, prompt: String?) async throws -> ASRStreamStartResult
     func feedASRStreamChunk(sessionId: String, pcm16Data: Data) async throws -> ASRStreamChunkResult
@@ -67,6 +68,49 @@ public extension WorkerServerDelegate {
     }
 
     func closeASRStream(sessionId _: String) async {}
+
+    func prefillChat(_ request: HTTPChatPrefillRequest) async throws -> HTTPChatPrefillResponse {
+        throw WorkerHTTPError.engineUnavailable("Chat prefix prefill is not implemented by this worker")
+    }
+}
+
+public struct HTTPChatPrefillRequest: Sendable {
+    public let model: String?
+    public let systemPrompt: String?
+    public let userPrefix: String
+    public let promptCacheKey: String
+    public let baseCacheKey: String?
+    public let enableThinking: Bool
+
+    public init(
+        model: String?,
+        systemPrompt: String?,
+        userPrefix: String,
+        promptCacheKey: String,
+        baseCacheKey: String?,
+        enableThinking: Bool
+    ) {
+        self.model = model
+        self.systemPrompt = systemPrompt
+        self.userPrefix = userPrefix
+        self.promptCacheKey = promptCacheKey
+        self.baseCacheKey = baseCacheKey
+        self.enableThinking = enableThinking
+    }
+}
+
+public struct HTTPChatPrefillResponse: Sendable {
+    public let model: String
+    public let prefixTokens: Int
+    public let kvCacheHit: Bool
+    public let prefillMs: Double
+
+    public init(model: String, prefixTokens: Int, kvCacheHit: Bool, prefillMs: Double) {
+        self.model = model
+        self.prefixTokens = prefixTokens
+        self.kvCacheHit = kvCacheHit
+        self.prefillMs = prefillMs
+    }
 }
 
 public struct HTTPChatRequest: Sendable {
@@ -505,6 +549,9 @@ public final class WorkerHTTPServer: @unchecked Sendable {
             case ("POST", "/v1/chat/completions"), ("POST", "/infer/chat"):
                 try await handleChat(req, fd: fd, requestID: requestID)
 
+            case ("POST", "/v1/chat/prefill"), ("POST", "/infer/chat/prefill"):
+                try await handleChatPrefill(req, fd: fd, requestID: requestID)
+
             case ("POST", "/v1/audio/transcriptions"), ("POST", "/infer/asr"):
                 try await handleASR(req, fd: fd, requestID: requestID)
 
@@ -799,6 +846,70 @@ public final class WorkerHTTPServer: @unchecked Sendable {
             payload["prompt_starts_think"] = res.promptStartsThink
         }
         Self.writeJSONResponse(fd: fd, status: 200, object: payload, requestID: requestID)
+    }
+
+    private func handleChatPrefill(_ req: ParsedHTTPRequest, fd: Int32, requestID: String) async throws {
+        guard let json = try JSONSerialization.jsonObject(with: req.body) as? [String: Any] else {
+            throw WorkerHTTPError.invalidRequest("Expected JSON object body")
+        }
+        let model = json["model"] as? String
+        guard let promptCacheKey = (json["prompt_cache_key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !promptCacheKey.isEmpty
+        else {
+            throw WorkerHTTPError.invalidRequest("Missing non-empty 'prompt_cache_key'")
+        }
+        let baseCacheKey = (json["base_cache_key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let enableThinking = (json["enable_thinking"] as? Bool) ?? true
+
+        var systemPrompt = json["system_prompt"] as? String
+        var userPrefix = json["prompt"] as? String ?? ""
+        if let messages = json["messages"] as? [[String: Any]], !messages.isEmpty {
+            var sysParts: [String] = []
+            var userParts: [String] = []
+            for msg in messages {
+                let role = (msg["role"] as? String ?? "").lowercased()
+                let content = msg["content"] as? String ?? ""
+                if role == "system" {
+                    sysParts.append(content)
+                } else if role == "user" {
+                    userParts.append(content)
+                } else if !content.isEmpty {
+                    userParts.append("\(role): \(content)")
+                }
+            }
+            if !sysParts.isEmpty {
+                systemPrompt = sysParts.joined(separator: "\n")
+            }
+            if !userParts.isEmpty {
+                userPrefix = userParts.joined(separator: "\n")
+            }
+        }
+
+        let hasSystem = !(systemPrompt?.isEmpty ?? true)
+        guard hasSystem || !userPrefix.isEmpty else {
+            throw WorkerHTTPError.invalidRequest("Missing system or user prefix content")
+        }
+
+        let prefillReq = HTTPChatPrefillRequest(
+            model: model,
+            systemPrompt: systemPrompt,
+            userPrefix: userPrefix,
+            promptCacheKey: promptCacheKey,
+            baseCacheKey: (baseCacheKey?.isEmpty ?? true) ? nil : baseCacheKey,
+            enableThinking: enableThinking
+        )
+        let res = try await delegate.prefillChat(prefillReq)
+        Self.writeJSONResponse(
+            fd: fd,
+            status: 200,
+            object: [
+                "model": res.model,
+                "prefix_tokens": res.prefixTokens,
+                "kv_cache_hit": res.kvCacheHit,
+                "prefill_ms": res.prefillMs,
+            ],
+            requestID: requestID
+        )
     }
 
     private func handleASR(_ req: ParsedHTTPRequest, fd: Int32, requestID: String) async throws {

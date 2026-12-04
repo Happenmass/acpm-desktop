@@ -382,6 +382,24 @@ pub async fn start_asr_stream(
         "asr_stream_start",
     )?;
 
+    if !resolved.entry.features.supports_streaming {
+        return Err(env.pool.record_failure(
+            &ctx,
+            Some(&resolved.entry.id),
+            "asr_stream_start",
+            FailureStage::HttpAdmission,
+            ErrorCode::NotImplemented,
+            "STREAMING_NOT_SUPPORTED",
+            &format!(
+                "Model '{}' does not support streaming transcription; use POST /v1/audio/transcriptions instead.",
+                resolved.entry.id
+            ),
+            None,
+            0,
+            None,
+        ));
+    }
+
     let lease = env
         .scheduler
         .acquire_execution(&env.pool, &resolved, &ctx, "asr_stream_start", true, true)
@@ -408,7 +426,7 @@ pub async fn start_asr_stream(
     )
     .await?;
 
-    serde_json::from_slice(&resp.body).map_err(|e| {
+    let parsed: AsrStreamStartResponse = serde_json::from_slice(&resp.body).map_err(|e| {
         env.pool.record_failure(
             &ctx,
             Some(&resolved.entry.id),
@@ -421,7 +439,10 @@ pub async fn start_asr_stream(
             started.elapsed().as_millis() as i64,
             Some(meta.pid),
         )
-    })
+    })?;
+    env.pool
+        .mark_asr_stream_active(&resolved.entry.id, &parsed.session_id);
+    Ok(parsed)
 }
 
 pub async fn feed_asr_stream_chunk(
@@ -459,7 +480,7 @@ pub async fn feed_asr_stream_chunk(
         "pcm16_base64": req.pcm16_base64,
     });
     let bytes = serde_json::to_vec(&worker_body).unwrap();
-    let (resp, meta) = post_worker_and_release(
+    let (resp, meta) = match post_worker_and_release(
         env,
         lease,
         "/infer/asr/stream/chunk",
@@ -472,9 +493,19 @@ pub async fn feed_asr_stream_chunk(
         "WORKER_ASR_STREAM_CHUNK_FAILED",
         true,
     )
-    .await?;
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            if err.detail == "STREAM_NOT_FOUND" {
+                env.pool
+                    .clear_asr_stream(&resolved.entry.id, Some(&req.session_id));
+            }
+            return Err(err);
+        }
+    };
 
-    serde_json::from_slice(&resp.body).map_err(|e| {
+    let parsed: AsrStreamChunkResponse = serde_json::from_slice(&resp.body).map_err(|e| {
         env.pool.record_failure(
             &ctx,
             Some(&resolved.entry.id),
@@ -487,7 +518,10 @@ pub async fn feed_asr_stream_chunk(
             started.elapsed().as_millis() as i64,
             Some(meta.pid),
         )
-    })
+    })?;
+    env.pool
+        .touch_asr_stream(&resolved.entry.id, &req.session_id);
+    Ok(parsed)
 }
 
 pub async fn reset_asr_stream(
@@ -526,7 +560,7 @@ pub async fn reset_asr_stream(
         "prompt": req.prompt,
     });
     let bytes = serde_json::to_vec(&worker_body).unwrap();
-    let (resp, meta) = post_worker_and_release(
+    let (resp, meta) = match post_worker_and_release(
         env,
         lease,
         "/infer/asr/stream/reset",
@@ -539,9 +573,19 @@ pub async fn reset_asr_stream(
         "WORKER_ASR_STREAM_RESET_FAILED",
         true,
     )
-    .await?;
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            if err.detail == "STREAM_NOT_FOUND" {
+                env.pool
+                    .clear_asr_stream(&resolved.entry.id, Some(&req.session_id));
+            }
+            return Err(err);
+        }
+    };
 
-    serde_json::from_slice(&resp.body).map_err(|e| {
+    let parsed: AsrStreamStatusResponse = serde_json::from_slice(&resp.body).map_err(|e| {
         env.pool.record_failure(
             &ctx,
             Some(&resolved.entry.id),
@@ -554,7 +598,10 @@ pub async fn reset_asr_stream(
             started.elapsed().as_millis() as i64,
             Some(meta.pid),
         )
-    })
+    })?;
+    env.pool
+        .touch_asr_stream(&resolved.entry.id, &req.session_id);
+    Ok(parsed)
 }
 
 pub async fn finish_asr_stream(
@@ -593,7 +640,7 @@ pub async fn finish_asr_stream(
         "close_after": req.close_after,
     });
     let bytes = serde_json::to_vec(&worker_body).unwrap();
-    let (resp, meta) = post_worker_and_release(
+    let (resp, meta) = match post_worker_and_release(
         env,
         lease,
         "/infer/asr/stream/finish",
@@ -606,9 +653,23 @@ pub async fn finish_asr_stream(
         "WORKER_ASR_STREAM_FINISH_FAILED",
         true,
     )
-    .await?;
+    .await
+    {
+        Ok(ok) => ok,
+        Err(err) => {
+            if err.detail == "STREAM_NOT_FOUND" || req.close_after {
+                env.pool
+                    .clear_asr_stream(&resolved.entry.id, Some(&req.session_id));
+            }
+            return Err(err);
+        }
+    };
 
-    serde_json::from_slice(&resp.body).map_err(|e| {
+    let parsed: AsrStreamFinishResponse = serde_json::from_slice(&resp.body).map_err(|e| {
+        if req.close_after {
+            env.pool
+                .clear_asr_stream(&resolved.entry.id, Some(&req.session_id));
+        }
         env.pool.record_failure(
             &ctx,
             Some(&resolved.entry.id),
@@ -621,7 +682,15 @@ pub async fn finish_asr_stream(
             started.elapsed().as_millis() as i64,
             Some(meta.pid),
         )
-    })
+    })?;
+    if req.close_after {
+        env.pool
+            .clear_asr_stream(&resolved.entry.id, Some(&req.session_id));
+    } else {
+        env.pool
+            .touch_asr_stream(&resolved.entry.id, &req.session_id);
+    }
+    Ok(parsed)
 }
 
 pub async fn close_asr_stream(
@@ -638,6 +707,9 @@ pub async fn close_asr_stream(
         &ctx,
         "asr_stream_close",
     )?;
+
+    env.pool
+        .clear_asr_stream(&resolved.entry.id, Some(&req.session_id));
 
     let Some(lease) = env
         .scheduler
@@ -662,6 +734,7 @@ pub async fn close_asr_stream(
         &bytes,
     )
     .await;
+    drop(lease);
 
     Ok(AsrStreamStatusResponse {
         session_id: req.session_id,

@@ -25,7 +25,7 @@ use acpm_pal::{default_telemetry, HostProfile, RuntimePaths, SystemTelemetry};
 use acpm_protocol::{
     AddVoiceClipsRequest, AddVoiceClipsResponse, ApiError, ApiErrorEnvelope,
     AsrStreamChunkRequest, AsrStreamCloseRequest, AsrStreamFinishRequest, AsrStreamResetRequest,
-    AsrStreamStartRequest, BudgetTier, ChatCompletionRequest, CreateSpeechBatchRequest,
+    AsrStreamStartRequest, BudgetTier, ChatCompletionRequest, ChatPrefillRequest, CreateSpeechBatchRequest,
     CreateVoiceRequest, DiagnosticFailure, ErrorCode, FailureStage, ImportVoiceClipsRequest,
     ModelDownloadState, ModelScanRequest, ModelStatusInfo, Priority, RuntimesListResponse,
     ShotDetectionRequest, SpeechBatchState, SpeechRequest, StartDownloadRequest,
@@ -455,6 +455,18 @@ async fn chat_completions_handler(
             Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
             Err(err) => api_error_into_response(err),
         }
+    }
+}
+
+async fn chat_prefill_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<ChatPrefillRequest>,
+) -> Response {
+    let ctx = extract_request_context(&headers);
+    match state.supervisor.chat_prefill(payload, ctx).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => api_error_into_response(err),
     }
 }
 
@@ -1149,7 +1161,7 @@ fn parse_tags_field(raw: &str) -> Vec<String> {
 
 fn pick_installed_asr_model(supervisor: &RuntimeSupervisor) -> Option<String> {
     let models = supervisor.list_models_status();
-    for preferred in ["qwen3-asr-1.7b", "qwen3-asr-0.6b"] {
+    for preferred in ["qwen3-asr-1.7b", "qwen3-asr-0.6b", "sensevoice-small"] {
         if models
             .iter()
             .any(|m| m.id == preferred && m.installed && m.capability == acpm_protocol::Capability::Asr)
@@ -2391,6 +2403,7 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/v1/system/events", get(system_events))
         .route("/v1/system/unload-all", post(unload_all_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
+        .route("/v1/chat/prefill", post(chat_prefill_handler))
         .route(
             "/v1/audio/transcriptions",
             post(audio_transcriptions_handler),

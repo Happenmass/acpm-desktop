@@ -245,6 +245,7 @@
         "supports_cot": false,
         "supports_prompt_cache": false,
         "supports_voice_clone": false,
+        "supports_streaming": true,
         "sample_rate_hz": 16000
       },
       "lifecycle": {
@@ -317,6 +318,7 @@
         "supports_cot": false,
         "supports_prompt_cache": false,
         "supports_voice_clone": false,
+        "supports_streaming": true,
         "sample_rate_hz": 16000
       },
       "lifecycle": {
@@ -375,6 +377,61 @@
               "size": 1024,
               "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
               "url": "https://models.example.invalid/qwen3-asr-1.7b/cuda-fp16/config.json"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sensevoice-small",
+      "capability": "asr",
+      "display_name": "SenseVoice Small (CPU)",
+      "description": "跨平台 CPU ONNX 多语种语音识别模型（中/粤/英/日/韩，int8 量化，sherpa-onnx 导出），不占用 GPU 显存，适合作为 Qwen3-ASR 的轻量 CPU 备选。",
+      "features": {
+        "supports_cot": false,
+        "supports_prompt_cache": false,
+        "supports_voice_clone": false,
+        "supports_streaming": false,
+        "sample_rate_hz": 16000
+      },
+      "lifecycle": {
+        "default_priority": "interactive",
+        "idle_timeout_sec": 1200,
+        "pin_policy": "auto",
+        "kv_cache_slots": 0,
+        "voice_cache_slots": 0
+      },
+      "variants": [
+        {
+          "variant_id": "any-cpu-onnx-int8",
+          "platform": "any",
+          "accelerator": "cpu",
+          "quant": "int8",
+          "engine": "onnxruntime",
+          "runtime_id": "onnx-cpu",
+          "weight_spec": {
+            "format": "onnx",
+            "required_files": ["tokens.txt"],
+            "any_of_files": ["model.int8.onnx", "model.onnx"],
+            "hf_keywords": ["sense-voice", "int8"],
+            "codex_subpath": "sherpa-onnx/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17",
+            "local_keywords": ["sense-voice", "int8"]
+          },
+          "compute_slot": { "type": "cpu" },
+          "footprint": { "unified_mb": 420, "system_ram_mb": 420 },
+          "disk_mb": 229,
+          "files": [
+            {
+              "path": "model.int8.onnx",
+              "size": 239233841,
+              "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51",
+              "url": "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/resolve/main/model.int8.onnx"
+            },
+            {
+              "path": "tokens.txt",
+              "size": 315894,
+              "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc",
+              "url": "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/resolve/main/tokens.txt"
             }
           ]
         }

@@ -1009,6 +1009,7 @@ sys.exit(0)
                     stream: false,
                     separate_reasoning: false,
                     prompt_cache_key: None,
+                    enable_thinking: None,
                 },
                 RequestContext {
                     request_id: "ime-preempt-1".to_string(),

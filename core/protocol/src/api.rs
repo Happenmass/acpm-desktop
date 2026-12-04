@@ -45,6 +45,27 @@ pub struct ChatCompletionRequest {
     pub separate_reasoning: bool,
     #[serde(default)]
     pub prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPrefillRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    pub prompt_cache_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatPrefillResponse {
+    pub model: String,
+    pub prefix_tokens: u32,
+    pub kv_cache_hit: bool,
+    pub prefill_ms: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1743,25 +1743,13 @@ private final class QwenStreamingInferenceSessionCore: @unchecked Sendable, Stre
         let eosTokenIds = [151645, 151643]
         let confirmedCount = params.confirmedTokenIds.count
 
-        let inputIds = model.buildPrompt(
-            numAudioTokens: numAudioTokens,
+        let prefill = model.prefillPromptWithPrefixCache(
+            audioFeatures: audioFeatures,
             context: params.config.context,
             language: params.config.language
         )
-
-        let embeds = model.model.embedTokens(inputIds)
-        let inputsEmbeds = model.mergeAudioFeatures(
-            inputsEmbeds: embeds,
-            audioFeatures: audioFeatures.asType(embeds.dtype),
-            inputIds: inputIds
-        )
-
-        let cache = model.makeCache()
-        var logits = model.callAsFunction(
-            inputIds: inputIds,
-            inputEmbeddings: inputsEmbeds,
-            cache: cache
-        )
+        let cache = prefill.cache
+        var logits = prefill.logits
         eval(logits)
 
         if Task.isCancelled { return }
@@ -1776,11 +1764,10 @@ private final class QwenStreamingInferenceSessionCore: @unchecked Sendable, Stre
         var allTokenIds: [Int] = params.confirmedTokenIds
         let startTime = Date()
 
-        for token in params.confirmedTokenIds {
+        if !params.confirmedTokenIds.isEmpty {
             if Task.isCancelled { return }
-
-            let tokenArray = MLXArray([Int32(token)]).expandedDimensions(axis: 0)
-            logits = model.callAsFunction(inputIds: tokenArray, cache: cache)
+            let confirmedArray = MLXArray(params.confirmedTokenIds.map { Int32($0) }).expandedDimensions(axis: 0)
+            logits = model.callAsFunction(inputIds: confirmedArray, cache: cache)
             eval(logits)
         }
 
@@ -2434,25 +2421,13 @@ private final class QwenStreamingInferenceSessionCore: @unchecked Sendable, Stre
         let numAudioTokens = audioFeatures.dim(0)
         let eosTokenIds = [151645, 151643]
 
-        let inputIds = model.buildPrompt(
-            numAudioTokens: numAudioTokens,
+        let prefill = model.prefillPromptWithPrefixCache(
+            audioFeatures: audioFeatures,
             context: contextOverride ?? config.context,
             language: languageOverride ?? config.language
         )
-
-        let embeds = model.model.embedTokens(inputIds)
-        let inputsEmbeds = model.mergeAudioFeatures(
-            inputsEmbeds: embeds,
-            audioFeatures: audioFeatures.asType(embeds.dtype),
-            inputIds: inputIds
-        )
-
-        let cache = model.makeCache()
-        var logits = model.callAsFunction(
-            inputIds: inputIds,
-            inputEmbeddings: inputsEmbeds,
-            cache: cache
-        )
+        let cache = prefill.cache
+        var logits = prefill.logits
         eval(logits)
 
         let windowedSeconds = Double(numAudioTokens) / 13.0

@@ -142,6 +142,21 @@ pub fn worker_mode_for_capability(cap: Capability) -> Option<WorkerMode> {
     }
 }
 
+const ASR_STREAM_PROTECT_TTL_MS: i64 = 10 * 60 * 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReapReason {
+    PressureCritical,
+    PressureWarnNonInteractive,
+    IdleTimeout,
+}
+
+fn has_live_asr_stream(st: &ManagedWorkerMutable, now_ms: i64) -> bool {
+    st.active_asr_stream
+        .as_ref()
+        .is_some_and(|(_, touched_at_ms)| now_ms.saturating_sub(*touched_at_ms) < ASR_STREAM_PROTECT_TTL_MS)
+}
+
 pub struct ManagedWorkerMutable {
     pub state: WorkerState,
     pub model_load_ms: Option<f64>,
@@ -152,6 +167,7 @@ pub struct ManagedWorkerMutable {
     pub voice_cache_entries: usize,
     pub in_flight: usize,
     pub last_active_at_ms: i64,
+    pub active_asr_stream: Option<(String, i64)>,
     pub last_error: Option<(FailureStage, String, Option<String>)>,
 }
 
@@ -489,6 +505,42 @@ impl WorkerPool {
         )
     }
 
+    pub fn mark_asr_stream_active(&self, model_id: &str, session_id: &str) {
+        let now_ms = Utc::now().timestamp_millis();
+        let workers = self.workers.lock().unwrap();
+        if let Some(PoolEntry::Active(w)) = workers.get(model_id) {
+            let mut st = w.mutable.lock().unwrap();
+            st.active_asr_stream = Some((session_id.to_string(), now_ms));
+            st.last_active_at_ms = now_ms;
+        }
+    }
+
+    pub fn touch_asr_stream(&self, model_id: &str, session_id: &str) {
+        let now_ms = Utc::now().timestamp_millis();
+        let workers = self.workers.lock().unwrap();
+        if let Some(PoolEntry::Active(w)) = workers.get(model_id) {
+            let mut st = w.mutable.lock().unwrap();
+            st.active_asr_stream = Some((session_id.to_string(), now_ms));
+            st.last_active_at_ms = now_ms;
+        }
+    }
+
+    pub fn clear_asr_stream(&self, model_id: &str, session_id: Option<&str>) {
+        let workers = self.workers.lock().unwrap();
+        if let Some(PoolEntry::Active(w)) = workers.get(model_id) {
+            let mut st = w.mutable.lock().unwrap();
+            let should_clear = match (&st.active_asr_stream, session_id) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some((cur_id, _)), Some(target_id)) => cur_id == target_id,
+            };
+            if should_clear {
+                st.active_asr_stream = None;
+            }
+            st.last_active_at_ms = Utc::now().timestamp_millis();
+        }
+    }
+
     pub fn try_lease_warm(self: &Arc<Self>, model_id: &str, mark_running: bool) -> WarmLookup {
         let existing = {
             let workers = self.workers.lock().unwrap();
@@ -635,7 +687,9 @@ impl WorkerPool {
             .map(|entry| match entry {
                 PoolEntry::Active(w) => {
                     let st = w.mutable.lock().unwrap();
-                    let in_flight = if matches!(st.state, WorkerState::Starting | WorkerState::Loading) {
+                    let in_flight = if matches!(st.state, WorkerState::Starting | WorkerState::Loading)
+                        || has_live_asr_stream(&st, now_ms)
+                    {
                         st.in_flight.max(1)
                     } else {
                         st.in_flight
@@ -849,6 +903,7 @@ impl WorkerPool {
                 voice_cache_entries: 0,
                 in_flight: 0,
                 last_active_at_ms: now_ms,
+                active_asr_stream: None,
                 last_error: None,
             }),
         });
@@ -1125,7 +1180,83 @@ impl WorkerPool {
             if st.state != WorkerState::Failed {
                 st.state = WorkerState::Unloading;
             }
+            st.active_asr_stream = None;
         }
+        self.shutdown_unloading_worker(model_id, worker).await;
+    }
+
+    async fn reap_worker_if_eligible(&self, model_id: &str, reason: ReapReason) -> bool {
+        let worker = {
+            let workers = self.workers.lock().unwrap();
+            match workers.get(model_id) {
+                Some(PoolEntry::Active(w)) => Some(Arc::clone(w)),
+                _ => None,
+            }
+        };
+        let Some(worker) = worker else {
+            return false;
+        };
+
+        let now_ms = Utc::now().timestamp_millis();
+        let eligible = {
+            let mut st = worker.mutable.lock().unwrap();
+            if st.in_flight > 0
+                || st.state != WorkerState::Warm
+                || has_live_asr_stream(&st, now_ms)
+            {
+                false
+            } else {
+                let still_due = match reason {
+                    ReapReason::PressureCritical => {
+                        self.telemetry.memory_pressure() == MemoryPressure::Critical
+                    }
+                    ReapReason::PressureWarnNonInteractive => {
+                        let pressure = self.telemetry.memory_pressure();
+                        pressure == MemoryPressure::Critical
+                            || (pressure == MemoryPressure::Warn
+                                && worker.priority != Priority::Interactive)
+                    }
+                    ReapReason::IdleTimeout => {
+                        st.pin_policy != PinPolicy::Pinned
+                            && st.idle_timeout_sec > 0
+                            && now_ms.saturating_sub(st.last_active_at_ms)
+                                >= (st.idle_timeout_sec as i64) * 1000
+                    }
+                };
+                if still_due {
+                    st.state = WorkerState::Unloading;
+                    st.active_asr_stream = None;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if !eligible {
+            return false;
+        }
+
+        self.shutdown_unloading_worker(model_id, worker).await;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn reap_idle_if_eligible_for_test(&self, model_id: &str) -> bool {
+        self.reap_worker_if_eligible(model_id, ReapReason::IdleTimeout)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_active_ms_for_test(&self, model_id: &str, last_active_at_ms: i64) {
+        let workers = self.workers.lock().unwrap();
+        if let Some(PoolEntry::Active(w)) = workers.get(model_id) {
+            let mut st = w.mutable.lock().unwrap();
+            st.last_active_at_ms = last_active_at_ms;
+        }
+    }
+
+    async fn shutdown_unloading_worker(&self, model_id: &str, worker: Arc<ManagedWorker>) {
         self.emit_model_state(
             &worker.model_id,
             WorkerState::Unloading,
@@ -1309,7 +1440,7 @@ impl WorkerPool {
                 .collect()
         };
 
-        let mut to_evict = Vec::new();
+        let mut to_evict: Vec<(String, ReapReason)> = Vec::new();
         for w in workers_snapshot {
             if let Ok(mem) = self.telemetry.process_memory(w.pid) {
                 if mem.total_mb() > 0 {
@@ -1318,26 +1449,31 @@ impl WorkerPool {
                 }
             }
 
-            let (state, in_flight, last_active_at_ms, pin_policy, idle_timeout_sec) = {
-                let st = w.mutable.lock().unwrap();
+            let (state, in_flight, last_active_at_ms, pin_policy, idle_timeout_sec, has_stream) = {
+                let mut st = w.mutable.lock().unwrap();
+                let live_stream = has_live_asr_stream(&st, now_ms);
+                if !live_stream && st.active_asr_stream.is_some() {
+                    st.active_asr_stream = None;
+                }
                 (
                     st.state,
                     st.in_flight,
                     st.last_active_at_ms,
                     st.pin_policy,
                     st.idle_timeout_sec,
+                    live_stream,
                 )
             };
-            if in_flight > 0 || state != WorkerState::Warm {
+            if in_flight > 0 || state != WorkerState::Warm || has_stream {
                 continue;
             }
 
             if pressure == MemoryPressure::Critical {
-                to_evict.push(w.model_id.clone());
+                to_evict.push((w.model_id.clone(), ReapReason::PressureCritical));
                 continue;
             }
             if pressure == MemoryPressure::Warn && w.priority != Priority::Interactive {
-                to_evict.push(w.model_id.clone());
+                to_evict.push((w.model_id.clone(), ReapReason::PressureWarnNonInteractive));
                 continue;
             }
             if pressure == MemoryPressure::Warn && w.priority == Priority::Interactive {
@@ -1347,14 +1483,15 @@ impl WorkerPool {
             if pin_policy != PinPolicy::Pinned && idle_timeout_sec > 0 {
                 let idle_ms = now_ms.saturating_sub(last_active_at_ms);
                 if idle_ms >= (idle_timeout_sec as i64) * 1000 {
-                    to_evict.push(w.model_id.clone());
+                    to_evict.push((w.model_id.clone(), ReapReason::IdleTimeout));
                 }
             }
         }
 
-        for id in to_evict {
-            info!(model = %id, ?pressure, "reaping idle worker");
-            self.stop_and_remove_worker(&id).await;
+        for (id, reason) in to_evict {
+            if self.reap_worker_if_eligible(&id, reason).await {
+                info!(model = %id, ?pressure, ?reason, "reaping idle worker");
+            }
         }
     }
 

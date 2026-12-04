@@ -123,6 +123,7 @@ pub(crate) fn is_inference_path(path: &str) -> bool {
             | "/v1/audio/transcriptions/stream/finish"
             | "/v1/audio/transcriptions/stream/close"
             | "/v1/chat/completions"
+            | "/v1/chat/prefill"
             | "/v1/audio/speech"
     )
 }

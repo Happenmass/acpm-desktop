@@ -3,7 +3,7 @@ use crate::worker_client::open_chat_stream;
 use crate::worker_pool::RequestContext;
 use acpm_protocol::{
     ApiError, Capability, ChatChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
-    ErrorCode, FailureStage, TimingMetrics, UsageStats,
+    ChatPrefillRequest, ChatPrefillResponse, ErrorCode, FailureStage, TimingMetrics, UsageStats,
 };
 use acpm_scheduler::{CotChunk, CotStreamSplitter};
 use axum::response::sse::Event;
@@ -57,6 +57,7 @@ pub async fn chat_completion(
         "max_tokens": req.max_tokens.unwrap_or(512),
         "separate_reasoning": false,
         "prompt_cache_key": req.prompt_cache_key,
+        "enable_thinking": req.enable_thinking.unwrap_or(true),
         "stream": false,
     });
     let bytes = serde_json::to_vec(&worker_body).unwrap();
@@ -214,6 +215,7 @@ pub async fn chat_completion_stream(
         "max_tokens": req.max_tokens.unwrap_or(512),
         "separate_reasoning": false,
         "prompt_cache_key": req.prompt_cache_key,
+        "enable_thinking": req.enable_thinking.unwrap_or(true),
         "stream": true,
     });
     let bytes = serde_json::to_vec(&worker_body).unwrap();
@@ -507,4 +509,81 @@ async fn emit_sse_cot_chunk(
     tx.send(Ok(Event::default().data(payload.to_string())))
         .await
         .is_ok()
+}
+
+pub async fn chat_prefill(
+    env: &Arc<PipelineEnv>,
+    req: ChatPrefillRequest,
+    ctx: RequestContext,
+) -> Result<ChatPrefillResponse, ApiError> {
+    env.record_caller(&ctx.caller);
+    let started = Instant::now();
+    let cache_key = req.prompt_cache_key.trim();
+    if req.messages.is_empty() || cache_key.is_empty() {
+        return Err(env.pool.record_failure(
+            &ctx,
+            Some(&req.model),
+            "chat_prefill",
+            FailureStage::HttpAdmission,
+            ErrorCode::InvalidRequest,
+            "INVALID_PREFILL_REQUEST",
+            "messages array and prompt_cache_key must not be empty.",
+            None,
+            0,
+            None,
+        ));
+    }
+
+    let resolved = env.resolve_model_for_capability(
+        &req.model,
+        None,
+        Capability::Llm,
+        &format!("Model '{}' is not an LLM.", req.model),
+        &ctx,
+        "chat_prefill",
+    )?;
+
+    let lease = env
+        .scheduler
+        .acquire_execution(&env.pool, &resolved, &ctx, "chat_prefill", true, true)
+        .await?;
+
+    let worker_body = serde_json::json!({
+        "model": resolved.entry.id,
+        "messages": req.messages,
+        "prompt_cache_key": cache_key,
+        "base_cache_key": req.base_cache_key,
+        "enable_thinking": req.enable_thinking.unwrap_or(true),
+    });
+    let bytes = serde_json::to_vec(&worker_body).unwrap();
+
+    let (resp, meta) = post_worker_and_release(
+        env,
+        lease,
+        "/infer/chat/prefill",
+        &resolved.entry.id,
+        &bytes,
+        &ctx,
+        "chat_prefill",
+        started,
+        ErrorCode::InvalidRequest,
+        "WORKER_PREFILL_ERROR",
+        false,
+    )
+    .await?;
+
+    serde_json::from_slice(&resp.body).map_err(|e| {
+        env.pool.record_failure(
+            &ctx,
+            Some(&resolved.entry.id),
+            "chat_prefill",
+            FailureStage::ResultValidation,
+            ErrorCode::InferenceFailed,
+            "INVALID_WORKER_JSON",
+            &format!("Failed parsing worker /infer/chat/prefill response: {e}"),
+            None,
+            started.elapsed().as_millis() as i64,
+            Some(meta.pid),
+        )
+    })
 }

@@ -299,21 +299,30 @@ def select_model(client: AcpmHttpClient, capability: str, requested: str | None)
 
     def score(m: dict[str, Any]) -> tuple[int, int, str]:
         s = 0
+        mid = str(m["id"]).lower()
         state = str(m.get("state", "STOPPED")).upper()
-        if state in {"WARM", "RUNNING"}:
-            s += 100
-        elif state == "LOADING":
-            s += 50
+        variant = str(m.get("selected_variant") or "").lower()
         model_path = str(m.get("model_path") or "").lower()
+        is_raw_hf = (
+            capability == "asr"
+            and "mlx" not in model_path
+            and (model_path.endswith("-hf") or "-hf/" in model_path)
+        )
+        if capability == "asr" and mid.startswith("qwen3-asr") and not is_raw_hf:
+            s += 200
+        elif capability == "asr" and "cpu" not in variant and not is_raw_hf:
+            s += 100
+        if state in {"WARM", "RUNNING"}:
+            s += 50
+        elif state == "LOADING":
+            s += 25
         if "mlx" in model_path:
             s += 30
-        if capability == "asr" and "mlx" not in model_path and (
-            model_path.endswith("-hf") or "-hf/" in model_path
-        ):
+        if is_raw_hf:
             s -= 50
-        if "1.7b" in m["id"]:
+        if "1.7b" in mid:
             s += 10
-        return (s, 1 if "1.7b" in m["id"] else 0, m["id"])
+        return (s, 1 if "1.7b" in mid else 0, m["id"])
 
     candidates.sort(key=score, reverse=True)
     return str(candidates[0]["id"])

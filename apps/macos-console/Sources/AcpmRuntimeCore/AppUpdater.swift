@@ -222,7 +222,7 @@ public final class AppUpdater {
         self.bundle = bundle
         self.userDefaults = userDefaults
         self.currentVersion = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.2.3"
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.2.4"
 
         if userDefaults.object(forKey: Self.autoCheckDefaultsKey) == nil {
             userDefaults.set(true, forKey: Self.autoCheckDefaultsKey)

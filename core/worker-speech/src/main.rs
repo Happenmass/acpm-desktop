@@ -1,18 +1,21 @@
 mod audio;
 mod pyannote_vad;
 mod runtime_lib;
+mod sensevoice_asr;
 mod transnet_shot;
 mod video;
 
 use acpm_pal::default_telemetry;
 use acpm_protocol::{
     ApiError, ApiErrorEnvelope, ErrorCode, FailureStage, ResourceVector, ShotDetectionRequest,
-    TimingMetrics, VadRequest, VadResponse, WorkerCommand, WorkerFrame, WorkerState, FRAME_PREFIX,
+    TimingMetrics, TranscriptionRequest, TranscriptionResponse, VadRequest, VadResponse,
+    WorkerCommand, WorkerFrame, WorkerState, FRAME_PREFIX,
 };
 use chrono::Utc;
 use clap::Parser;
 use pyannote_vad::PyannoteVad;
 use runtime_lib::resolve_model_file;
+use sensevoice_asr::SenseVoiceAsr;
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -51,12 +54,68 @@ struct Args {
     probe: bool,
 }
 
+enum LoadedEngine {
+    Vad(Arc<PyannoteVad>),
+    Shot(Arc<TransNetV2ShotDetector>),
+    Asr(Arc<SenseVoiceAsr>),
+}
+
+impl LoadedEngine {
+    fn as_vad(&self) -> Option<Arc<PyannoteVad>> {
+        match self {
+            Self::Vad(v) => Some(Arc::clone(v)),
+            _ => None,
+        }
+    }
+
+    fn as_shot(&self) -> Option<Arc<TransNetV2ShotDetector>> {
+        match self {
+            Self::Shot(s) => Some(Arc::clone(s)),
+            _ => None,
+        }
+    }
+
+    fn as_asr(&self) -> Option<Arc<SenseVoiceAsr>> {
+        match self {
+            Self::Asr(a) => Some(Arc::clone(a)),
+            _ => None,
+        }
+    }
+}
+
 struct SpeechState {
     model_id: String,
     token: String,
-    vad: Option<Arc<PyannoteVad>>,
-    shot: Option<Arc<TransNetV2ShotDetector>>,
+    engine: LoadedEngine,
     shutdown_tx: watch::Sender<bool>,
+}
+
+fn load_engine(mode: &str, model_dir: &Path, threads: usize) -> Result<LoadedEngine, (i32, String)> {
+    match mode {
+        "shot" => {
+            let shot_path = resolve_model_file(model_dir, &["transnetv2.onnx", "model.onnx"])
+                .ok_or_else(|| (3, format!("MISSING_TRANSNETV2_ONNX in {}", model_dir.display())))?;
+            TransNetV2ShotDetector::load(&shot_path, threads)
+                .map(|d| LoadedEngine::Shot(Arc::new(d)))
+                .map_err(|err| (4, err))
+        }
+        "asr" => {
+            let asr_path = resolve_model_file(model_dir, &["model.int8.onnx", "model.onnx"])
+                .ok_or_else(|| (3, format!("MISSING_SENSEVOICE_ONNX in {}", model_dir.display())))?;
+            let tokens_path = resolve_model_file(model_dir, &["tokens.txt"])
+                .ok_or_else(|| (3, format!("MISSING_SENSEVOICE_TOKENS in {}", model_dir.display())))?;
+            SenseVoiceAsr::load(&asr_path, &tokens_path, threads)
+                .map(|e| LoadedEngine::Asr(Arc::new(e)))
+                .map_err(|err| (4, err))
+        }
+        _ => {
+            let seg_path = resolve_model_file(model_dir, &["segmentation.onnx", "model.onnx"])
+                .ok_or_else(|| (3, format!("MISSING_SEGMENTATION_ONNX in {}", model_dir.display())))?;
+            PyannoteVad::load(&seg_path, threads)
+                .map(|v| LoadedEngine::Vad(Arc::new(v)))
+                .map_err(|err| (4, err))
+        }
+    }
 }
 
 fn emit_frame(frame: &WorkerFrame) {
@@ -115,57 +174,16 @@ async fn main() {
 
     let load_start = Instant::now();
     let threads = args.threads.clamp(1, 8);
-
-    let (vad, shot) = match args.mode.as_str() {
-        "shot" => {
-            let shot_model = resolve_model_file(model_dir, &["transnetv2.onnx", "model.onnx"]);
-            let Some(shot_path) = shot_model else {
-                emit_frame(&WorkerFrame::Error {
-                    stage: FailureStage::ModelLoad,
-                    detail: format!("MISSING_TRANSNETV2_ONNX in {}", model_dir.display()),
-                    native_code: None,
-                    fatal: true,
-                });
-                std::process::exit(3);
-            };
-            let detector = match TransNetV2ShotDetector::load(&shot_path, threads) {
-                Ok(d) => Some(Arc::new(d)),
-                Err(err) => {
-                    emit_frame(&WorkerFrame::Error {
-                        stage: FailureStage::ModelLoad,
-                        detail: err,
-                        native_code: None,
-                        fatal: true,
-                    });
-                    std::process::exit(4);
-                }
-            };
-            (None, detector)
-        }
-        _ => {
-            let seg_model = resolve_model_file(model_dir, &["segmentation.onnx", "model.onnx"]);
-            let Some(seg_path) = seg_model else {
-                emit_frame(&WorkerFrame::Error {
-                    stage: FailureStage::ModelLoad,
-                    detail: format!("MISSING_SEGMENTATION_ONNX in {}", model_dir.display()),
-                    native_code: None,
-                    fatal: true,
-                });
-                std::process::exit(3);
-            };
-            let v = match PyannoteVad::load(&seg_path, threads) {
-                Ok(v) => Some(Arc::new(v)),
-                Err(err) => {
-                    emit_frame(&WorkerFrame::Error {
-                        stage: FailureStage::ModelLoad,
-                        detail: err,
-                        native_code: None,
-                        fatal: true,
-                    });
-                    std::process::exit(4);
-                }
-            };
-            (v, None)
+    let engine = match load_engine(args.mode.as_str(), model_dir, threads) {
+        Ok(engine) => engine,
+        Err((exit_code, detail)) => {
+            emit_frame(&WorkerFrame::Error {
+                stage: FailureStage::ModelLoad,
+                detail,
+                native_code: None,
+                fatal: true,
+            });
+            std::process::exit(exit_code);
         }
     };
 
@@ -179,8 +197,7 @@ async fn main() {
     let state = Arc::new(SpeechState {
         model_id: args.model_id.clone(),
         token,
-        vad,
-        shot,
+        engine,
         shutdown_tx: shutdown_tx.clone(),
     });
 
@@ -478,14 +495,97 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 "state": "WARM",
                 "model_id": state.model_id,
                 "capabilities": {
-                    "vad": state.vad.is_some(),
-                    "shot": state.shot.is_some(),
+                    "vad": matches!(state.engine, LoadedEngine::Vad(_)),
+                    "shot": matches!(state.engine, LoadedEngine::Shot(_)),
+                    "asr": matches!(state.engine, LoadedEngine::Asr(_)),
                     "diarization": false,
                 },
                 "memory": current_process_memory(),
             });
             let bytes = serde_json::to_vec(&payload).unwrap();
             write_json_response(&mut stream, 200, &bytes, &request_id).await;
+        }
+        ("POST", "/infer/asr") => {
+            let parsed: TranscriptionRequest = match serde_json::from_slice(&req.body) {
+                Ok(r) => r,
+                Err(e) => {
+                    write_api_error(
+                        &mut stream,
+                        ErrorCode::InvalidRequest,
+                        FailureStage::HttpAdmission,
+                        "INVALID_ASR_REQUEST",
+                        &format!("Invalid /infer/asr JSON: {e}"),
+                        &request_id,
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let Some(asr) = state.engine.as_asr() else {
+                write_api_error(
+                    &mut stream,
+                    ErrorCode::ModelNotInstalled,
+                    FailureStage::ModelPrepare,
+                    "ASR_MODEL_NOT_LOADED",
+                    "SenseVoice ASR model is not loaded.",
+                    &request_id,
+                )
+                .await;
+                return;
+            };
+
+            let file_path = PathBuf::from(&parsed.file_path);
+            let language = parsed.language.clone();
+            let res = tokio::task::spawn_blocking(move || -> Result<TranscriptionResponse, String> {
+                let (samples, duration_ms) = audio::load_audio_16k_mono(&file_path)?;
+                asr.transcribe(&samples, duration_ms, language.as_deref())
+            })
+            .await;
+
+            match res {
+                Ok(Ok(resp)) => {
+                    let bytes = serde_json::to_vec(&resp).unwrap();
+                    write_json_response(&mut stream, 200, &bytes, &request_id).await;
+                }
+                Ok(Err(msg)) => {
+                    let code = if Path::new(&parsed.file_path).is_file() {
+                        ErrorCode::InferenceFailed
+                    } else {
+                        ErrorCode::AudioValidationFailed
+                    };
+                    write_api_error(
+                        &mut stream,
+                        code,
+                        FailureStage::Inference,
+                        "ASR_FAILED",
+                        &msg,
+                        &request_id,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    write_api_error(
+                        &mut stream,
+                        ErrorCode::InferenceFailed,
+                        FailureStage::Inference,
+                        "ASR_JOIN_ERROR",
+                        &e.to_string(),
+                        &request_id,
+                    )
+                    .await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/infer/asr/stream/") => {
+            write_api_error(
+                &mut stream,
+                ErrorCode::NotImplemented,
+                FailureStage::HttpAdmission,
+                "STREAMING_NOT_SUPPORTED",
+                "CPU ONNX ASR worker supports offline transcription only; use POST /v1/audio/transcriptions.",
+                &request_id,
+            )
+            .await;
         }
         ("POST", "/infer/vad") => {
             let parsed: VadRequest = match serde_json::from_slice(&req.body) {
@@ -503,7 +603,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     return;
                 }
             };
-            let Some(vad) = state.vad.clone() else {
+            let Some(vad) = state.engine.as_vad() else {
                 write_api_error(
                     &mut stream,
                     ErrorCode::ModelNotInstalled,
@@ -589,7 +689,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     return;
                 }
             };
-            let Some(shot) = state.shot.clone() else {
+            let Some(shot) = state.engine.as_shot() else {
                 write_api_error(
                     &mut stream,
                     ErrorCode::ModelNotInstalled,

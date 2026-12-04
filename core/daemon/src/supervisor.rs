@@ -10,7 +10,7 @@ use acpm_protocol::{
     ApiError, AsrStreamChunkRequest, AsrStreamChunkResponse, AsrStreamCloseRequest,
     AsrStreamFinishRequest, AsrStreamFinishResponse, AsrStreamResetRequest, AsrStreamStartRequest,
     AsrStreamStartResponse, AsrStreamStatusResponse, BudgetTier, ChatCompletionRequest,
-    ChatCompletionResponse, DiagnosticFailure, ErrorCode, FailureStage, ModelConfigOverrideSummary,
+    ChatCompletionResponse, ChatPrefillRequest, ChatPrefillResponse, DiagnosticFailure, ErrorCode, FailureStage, ModelConfigOverrideSummary,
     ModelDownloadState, ModelScanRequest, ModelScanResponse, ModelStatusInfo, PinPolicy, Priority,
     ResourceBudget, ResourceVector, RuntimeStatusInfo, ShotDetectionRequest, ShotDetectionResponse,
     SpeechBatchState, SpeechRequest, SystemConfigResponse, SystemStatusResponse,
@@ -736,6 +736,14 @@ impl RuntimeSupervisor {
         ctx: RequestContext,
     ) -> Result<mpsc::Receiver<Result<Event, Infallible>>, ApiError> {
         chat::chat_completion_stream(&self.inner.env, req, ctx).await
+    }
+
+    pub async fn chat_prefill(
+        &self,
+        req: ChatPrefillRequest,
+        ctx: RequestContext,
+    ) -> Result<ChatPrefillResponse, ApiError> {
+        chat::chat_prefill(&self.inner.env, req, ctx).await
     }
 
     pub async fn vad(&self, req: VadRequest, ctx: RequestContext) -> Result<VadResponse, ApiError> {
@@ -1464,6 +1472,272 @@ sys.exit(0)
             .unwrap();
         assert_eq!(sam2_status.state, WorkerState::Warm);
         assert_eq!(sam2_status.runtime_id.as_deref(), Some("python-torch"));
+
+        supervisor.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct DynamicPressureTelemetry {
+        profile: HostProfile,
+        pressure: Arc<Mutex<acpm_protocol::MemoryPressure>>,
+    }
+
+    impl SystemTelemetry for DynamicPressureTelemetry {
+        fn host_profile(&self) -> Result<HostProfile, acpm_pal::PalError> {
+            Ok(self.profile.clone())
+        }
+
+        fn process_memory(&self, _pid: u32) -> Result<ResourceVector, acpm_pal::PalError> {
+            Ok(ResourceVector::default())
+        }
+
+        fn memory_pressure(&self) -> acpm_protocol::MemoryPressure {
+            *self.pressure.lock().unwrap()
+        }
+
+        fn thermal_state(&self) -> acpm_protocol::ThermalState {
+            acpm_protocol::ThermalState::Nominal
+        }
+    }
+
+    fn write_asr_stream_reaper_mock_worker(dir: &Path, stdin_log: &Path) -> PathBuf {
+        let script = dir.join("asr_stream_mock.py");
+        let code = format!(
+            r#"#!/usr/bin/env python3
+import json, os, signal, socket, sys, threading
+
+args = sys.argv[1:]
+def arg_val(flag, default=""):
+    if flag in args:
+        idx = args.index(flag)
+        if idx + 1 < len(args):
+            return args[idx + 1]
+    return default
+
+ipc_path = arg_val("--ipc-path")
+stdin_log = {stdin_log:?}
+stop_event = threading.Event()
+
+def emit(obj):
+    sys.stdout.write("ACPM_FRAME\t" + json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+emit({{"type": "state", "state": "STARTING", "ts_ms": 1}})
+emit({{"type": "state", "state": "LOADING", "ts_ms": 2}})
+if os.path.exists(ipc_path):
+    os.remove(ipc_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(ipc_path)
+srv.listen(8)
+srv.settimeout(0.1)
+emit({{"type": "state", "state": "WARM", "ts_ms": 3, "model_load_ms": 4.0, "memory": {{"unified_mb": 2048}}}})
+
+def handle_conn(conn):
+    try:
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            buf += chunk
+        head, _ = buf.split(b"\r\n\r\n", 1)
+        path = head.decode("utf-8", errors="replace").split("\r\n")[0].split(" ")[1]
+        if path == "/infer/asr/stream/start":
+            resp = json.dumps({{"session_id": "sess-keep", "model": "qwen3-asr-1.7b", "sample_rate": 16000}}).encode("utf-8")
+        elif path == "/infer/asr/stream/close":
+            resp = json.dumps({{"session_id": "sess-keep", "status": "closed"}}).encode("utf-8")
+        elif path == "/shutdown":
+            resp = b'{{"status":"shutting_down"}}'
+            stop_event.set()
+        else:
+            resp = b'{{"status":"ok"}}'
+        http = (
+            f"HTTP/1.1 200 OK\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {{len(resp)}}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("utf-8") + resp
+        conn.sendall(http)
+    finally:
+        conn.close()
+
+def stdin_loop():
+    for line in sys.stdin:
+        with open(stdin_log, "a", encoding="utf-8") as f:
+            f.write(line)
+        if "shutdown" in line:
+            stop_event.set()
+            break
+    stop_event.set()
+
+signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+threading.Thread(target=stdin_loop, daemon=True).start()
+while not stop_event.is_set():
+    try:
+        conn, _ = srv.accept()
+        threading.Thread(target=handle_conn, args=(conn,), daemon=True).start()
+    except socket.timeout:
+        pass
+    except OSError:
+        break
+srv.close()
+if os.path.exists(ipc_path):
+    os.remove(ipc_path)
+sys.exit(0)
+"#,
+            stdin_log = stdin_log.to_string_lossy()
+        );
+        std::fs::write(&script, code).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        script
+    }
+
+    #[tokio::test]
+    async fn active_asr_stream_blocks_reaper_and_trim_and_toctou_rechecks() {
+        let tmp = std::env::temp_dir().join(format!("acpmd-stream-reap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let stdin_log = tmp.join("stdin.log");
+        let mock_bin = write_asr_stream_reaper_mock_worker(&tmp, &stdin_log);
+        let asr_dir = setup_fake_model(&tmp, "asr-8bit", Some(8));
+        let llm_dir = setup_fake_model(&tmp, "llm-8bit", Some(8));
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "qwen3-asr-1.7b".to_string(),
+            ModelOverrideConfig {
+                path: asr_dir,
+                quant: Some("8bit".to_string()),
+                idle_timeout_sec: Some(1),
+                pin_policy: None,
+            },
+        );
+        overrides.insert(
+            "yanmo-correct-4b-cot".to_string(),
+            ModelOverrideConfig {
+                path: llm_dir,
+                quant: Some("8bit".to_string()),
+                idle_timeout_sec: Some(1),
+                pin_policy: None,
+            },
+        );
+
+        let mut rt_overrides = BTreeMap::new();
+        rt_overrides.insert("mlx-swift".to_string(), mock_bin);
+
+        let pressure = Arc::new(Mutex::new(acpm_protocol::MemoryPressure::Normal));
+        let telemetry = Arc::new(DynamicPressureTelemetry {
+            profile: MockTelemetry::mac_16gb().profile,
+            pressure: Arc::clone(&pressure),
+        });
+        let paths = RuntimePaths::from_data_dir(&tmp);
+        let diagnostics = Arc::new(DiagnosticsStore::open(&paths.diagnostics_db));
+        let supervisor = RuntimeSupervisor::new(
+            ModelRegistry::embedded_default().unwrap(),
+            MockTelemetry::mac_16gb().host_profile().unwrap(),
+            paths,
+            telemetry,
+            diagnostics,
+            SupervisorConfig {
+                runtime_cli_overrides: rt_overrides,
+                runtime_file_overrides: BTreeMap::new(),
+                worker_sam2_script: None,
+                model_overrides: overrides,
+                budget_tier: BudgetTier::Balanced,
+                budget_override_mb: Some(16000),
+                default_idle_timeout_override: None,
+                queue_timeout: Duration::from_secs(10),
+                startup_timeout: Duration::from_secs(10),
+            },
+        );
+
+        let ctx = RequestContext {
+            request_id: "stream-reap-1".to_string(),
+            caller: "yanmo-ime".to_string(),
+            priority: Priority::Interactive,
+        };
+
+        let started = supervisor
+            .start_asr_stream(
+                AsrStreamStartRequest {
+                    model: "qwen3-asr-1.7b".to_string(),
+                    language: Some("auto".to_string()),
+                    prompt: None,
+                },
+                ctx.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.session_id, "sess-keep");
+
+        // Past idle_timeout_sec (1s) and under Warn & Critical pressure, active stream protects worker.
+        tokio::time::sleep(Duration::from_millis(1150)).await;
+        *pressure.lock().unwrap() = acpm_protocol::MemoryPressure::Warn;
+        supervisor.run_reaper_cycle().await;
+        *pressure.lock().unwrap() = acpm_protocol::MemoryPressure::Critical;
+        supervisor.run_reaper_cycle().await;
+
+        let mid_state = supervisor
+            .list_models_status()
+            .into_iter()
+            .find(|m| m.id == "qwen3-asr-1.7b")
+            .unwrap()
+            .state;
+        assert_eq!(mid_state, WorkerState::Warm);
+        let stdin_contents = std::fs::read_to_string(&stdin_log).unwrap_or_default();
+        assert!(!stdin_contents.contains("trim_cache"));
+
+        // TOCTOU check: load LLM, mark it stale, then refresh last_active_at_ms right before reap check.
+        *pressure.lock().unwrap() = acpm_protocol::MemoryPressure::Normal;
+        supervisor
+            .load_model("yanmo-correct-4b-cot", None, &ctx)
+            .await
+            .unwrap();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        supervisor
+            .inner
+            .env
+            .pool
+            .set_last_active_ms_for_test("yanmo-correct-4b-cot", now_ms - 10_000);
+        supervisor
+            .inner
+            .env
+            .pool
+            .set_last_active_ms_for_test("yanmo-correct-4b-cot", chrono::Utc::now().timestamp_millis());
+        assert!(!supervisor
+            .inner
+            .env
+            .pool
+            .reap_idle_if_eligible_for_test("yanmo-correct-4b-cot")
+            .await);
+
+        // Once stream is closed and idle_timeout elapses, ASR worker is reaped normally.
+        supervisor
+            .close_asr_stream(
+                AsrStreamCloseRequest {
+                    model: "qwen3-asr-1.7b".to_string(),
+                    session_id: "sess-keep".to_string(),
+                },
+                ctx,
+            )
+            .await
+            .unwrap();
+        supervisor
+            .inner
+            .env
+            .pool
+            .set_last_active_ms_for_test("qwen3-asr-1.7b", chrono::Utc::now().timestamp_millis() - 5_000);
+        supervisor.run_reaper_cycle().await;
+        let final_state = supervisor
+            .list_models_status()
+            .into_iter()
+            .find(|m| m.id == "qwen3-asr-1.7b")
+            .unwrap()
+            .state;
+        assert_eq!(final_state, WorkerState::Stopped);
 
         supervisor.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&tmp);

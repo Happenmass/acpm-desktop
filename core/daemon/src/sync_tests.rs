@@ -995,5 +995,6 @@ fn sync_http_recognizes_asr_stream_inference_paths() {
     assert!(crate::sync_http::is_inference_path("/v1/audio/transcriptions/stream/reset"));
     assert!(crate::sync_http::is_inference_path("/v1/audio/transcriptions/stream/finish"));
     assert!(crate::sync_http::is_inference_path("/v1/audio/transcriptions/stream/close"));
+    assert!(crate::sync_http::is_inference_path("/v1/chat/prefill"));
     assert!(!crate::sync_http::is_inference_path("/v1/devices"));
 }

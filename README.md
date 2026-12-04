@@ -34,8 +34,9 @@
             │ 私有 IPC + ACPM_FRAME\t   │
 ┌───────────▼──────────────────┐  ┌────▼───────────────────────────────┐
 │  macOS Workers               │  │  Cross-Platform / CPU Workers      │
-│  • acpm-worker-mlx (Swift)   │  │  • acpm-worker-speech (sherpa-onnx)│
-│    单多模式二进制: llm|asr|tts│  │    CPU Pyannote 3.0 VAD (随包内置) │
+│  • acpm-worker-mlx (Swift)   │  │  • acpm-worker-speech (ONNX CPU)   │
+│    单多模式二进制: llm|asr|tts│  │    Pyannote VAD / SenseVoice ASR   │
+│                              │  │    TransNetV2 Shot (CPU)            │
 └──────────────────────────────┘  └────────────────────────────────────┘
 ```
 
@@ -46,6 +47,7 @@
 | `yanmo-correct-4b-cot` | `llm` | `mlx-swift` (`MLXLLM`, 4/8-bit) | `cuda-llamacpp` (`q4_k_m`) | 流式 `<think>` 拆分、System Prompt 前缀 KV 缓存 | [HF 8-bit](https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit) |
 | `yanmo-correct-9b-cot` | `llm` | `mlx-swift` (`MLXLLM`, 8-bit) | — | 高精度蒸馏纠错（24 GB+ 推荐）、流式 `<think>` 拆分 | [HF 8-bit](https://huggingface.co/Happenmasss/yanmo-correct-9b-cot-mlx-8bit) |
 | `qwen3-asr-0.6b` / `1.7b` | `asr` | `mlx-swift` (`MLXAudioSTT`) | `cuda-qwen-asr` | `file_path` 零拷贝、`vad_filter` 长音频分窗 | MLX Community |
+| `sensevoice-small` | `asr` | `onnxruntime` (CPU) | `onnxruntime` (CPU) | 中/粤/英/日/韩 INT8 ONNX、零 GPU 显存占用（CPU 备选） | [csukuangfj/sherpa-onnx-sense-voice](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17) |
 | `qwen3-tts-0.6b` / `1.7b` | `tts` | `mlx-swift` (`MLXAudioTTS`) | `cuda-qwen-tts` | 参考音频音色克隆、音色库持久化、可抢占批量合成 | MLX Community |
 | `speech-vad-pyannote` | `vad` | `sherpa-onnx` (CPU) | `sherpa-onnx` (CPU) | Pyannote 3.0 ONNX（随 `AcpmRuntime.app` 内置开箱即用） | `sherpa-onnx` |
 | `video-shot-transnetv2` | `shot` | `onnxruntime` (CPU) | `onnxruntime` (CPU) | TransNetV2 分镜切点、渐变与黑场安全帧检测（~31 MB） | [elya5/transnetv2](https://huggingface.co/elya5/transnetv2) |

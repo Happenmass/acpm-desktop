@@ -261,6 +261,24 @@ mod tests {
             .expect("sam2 segment variant resolves on windows");
         assert_eq!(seg_win.engine, "pytorch-sam2");
         assert_eq!(seg_win.effective_runtime_id(), "python-torch");
+
+        let (qwen_entry, _) = registry
+            .resolve_variant("qwen3-asr-1.7b", "darwin-arm64", None)
+            .expect("qwen3-asr-1.7b resolves on mac");
+        assert!(qwen_entry.features.supports_streaming);
+
+        for plat in ["darwin-arm64", "windows-x64"] {
+            let (sv_entry, sv_var) = registry
+                .resolve_variant("sensevoice-small", plat, None)
+                .expect("sensevoice-small resolves cross-platform");
+            assert_eq!(sv_entry.capability, acpm_protocol::Capability::Asr);
+            assert!(!sv_entry.features.supports_streaming);
+            assert_eq!(sv_var.engine, "onnxruntime");
+            assert_eq!(sv_var.effective_runtime_id(), "onnx-cpu");
+            assert_eq!(sv_var.compute_slot, acpm_protocol::ComputeSlot::Cpu);
+            assert_eq!(sv_var.quant.as_deref(), Some("int8"));
+            assert_eq!(sv_var.files.len(), 2);
+        }
     }
 
     #[test]

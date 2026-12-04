@@ -88,15 +88,43 @@ public enum LLMStreamEvent: Sendable {
     case done(result: LLMGenerationResult)
 }
 
+public struct LLMPrefillResult: Sendable {
+    public let prefixTokens: Int
+    public let kvCacheHit: Bool
+    public let prefillMs: Double
+
+    public init(prefixTokens: Int, kvCacheHit: Bool, prefillMs: Double) {
+        self.prefixTokens = prefixTokens
+        self.kvCacheHit = kvCacheHit
+        self.prefillMs = prefillMs
+    }
+}
+
 public protocol LLMEngine: InferenceEngine {
     func generate(_ request: LLMGenerationRequest) async throws -> LLMGenerationResult
     func generateStream(
         _ request: LLMGenerationRequest,
         onEvent: @Sendable (LLMStreamEvent) -> Bool
     ) async throws -> LLMGenerationResult
+    func prefillPrefix(
+        systemPrompt: String?,
+        userPrefix: String,
+        promptCacheKey: String,
+        baseCacheKey: String?,
+        enableThinking: Bool
+    ) async throws -> LLMPrefillResult
 }
 
 public extension LLMEngine {
+    func prefillPrefix(
+        systemPrompt _: String?,
+        userPrefix _: String,
+        promptCacheKey _: String,
+        baseCacheKey _: String?,
+        enableThinking _: Bool
+    ) async throws -> LLMPrefillResult {
+        throw EngineSkeletonError.notWiredForPhase0("Prefix prefill is not implemented by this engine")
+    }
     func generateStream(
         _ request: LLMGenerationRequest,
         onEvent: @Sendable (LLMStreamEvent) -> Bool

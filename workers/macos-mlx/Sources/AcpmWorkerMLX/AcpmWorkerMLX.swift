@@ -163,6 +163,29 @@ private final class WorkerRuntimeDelegate: WorkerServerDelegate, @unchecked Send
         }
     }
 
+    func prefillChat(_ request: HTTPChatPrefillRequest) async throws -> HTTPChatPrefillResponse {
+        guard let llmEngine else {
+            throw WorkerHTTPError.engineUnavailable("LLM engine is not loaded in this worker")
+        }
+        return try await gpuSlot.withLock {
+            setRunning(true)
+            defer { setRunning(false) }
+            let res = try await llmEngine.prefillPrefix(
+                systemPrompt: request.systemPrompt,
+                userPrefix: request.userPrefix,
+                promptCacheKey: request.promptCacheKey,
+                baseCacheKey: request.baseCacheKey,
+                enableThinking: request.enableThinking
+            )
+            return HTTPChatPrefillResponse(
+                model: request.model ?? llmEngine.modelId,
+                prefixTokens: res.prefixTokens,
+                kvCacheHit: res.kvCacheHit,
+                prefillMs: res.prefillMs
+            )
+        }
+    }
+
     func transcribeAudio(_ request: HTTPASRRequest) async throws -> ASRTranscriptionResult {
         guard let asrEngine else {
             throw WorkerHTTPError.engineUnavailable("ASR engine is not loaded in this worker")

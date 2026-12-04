@@ -195,7 +195,7 @@ pub async fn post_worker_and_release(
 
     if !(200..300).contains(&resp.status) {
         let err_msg = String::from_utf8_lossy(&resp.body).to_string();
-        let fatal = resp.status >= 500;
+        let fatal = resp.status >= 500 && resp.status != 501;
         if fatal {
             env.discard_failed_worker(model_id).await;
         }
@@ -204,7 +204,9 @@ pub async fn post_worker_and_release(
             Some(model_id),
             operation,
             FailureStage::Inference,
-            if fatal {
+            if resp.status == 501 {
+                ErrorCode::NotImplemented
+            } else if fatal {
                 ErrorCode::InferenceFailed
             } else {
                 client_err_code
