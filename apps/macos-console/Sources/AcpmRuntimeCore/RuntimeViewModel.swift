@@ -559,6 +559,7 @@ public final class RuntimeViewModel {
                     mdnsHostname: cur.mdnsHostname,
                     mdnsBaseUrl: cur.mdnsBaseUrl,
                     httpBaseUrl: cur.httpBaseUrl,
+                    downloadProxy: cur.downloadProxy,
                     modelOverrides: cur.modelOverrides
                 )
             }
@@ -1233,6 +1234,21 @@ public final class RuntimeViewModel {
             showToast(describeError(error), kind: .error)
             await refresh()
             return false
+        }
+    }
+
+    public func updateDownloadProxy(_ raw: String) async {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let client = makeClient() else { return }
+        do {
+            config = try await client.updateSystemConfig(
+                UpdateSystemConfigRequest(
+                    downloadProxy: trimmed.isEmpty ? nil : trimmed,
+                    clearDownloadProxy: trimmed.isEmpty
+                )
+            )
+        } catch {
+            showToast(describeError(error), kind: .error)
         }
     }
 

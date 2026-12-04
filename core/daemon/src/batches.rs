@@ -895,6 +895,7 @@ sys.exit(0)
                 model_overrides: overrides,
                 budget_tier: BudgetTier::Balanced,
                 budget_override_mb: Some(budget_mb),
+                download_proxy: None,
                 default_idle_timeout_override: None,
                 queue_timeout: Duration::from_secs(10),
                 startup_timeout: Duration::from_secs(10),

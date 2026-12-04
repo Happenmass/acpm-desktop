@@ -156,6 +156,43 @@ struct AcpmRuntimeTests {
         #expect(spec.arguments.contains(reg.path))
     }
 
+    @Test func sanitizedDaemonEnvironmentStripsAmbientProxyAndPropagatesConfiguredProxy() {
+        let base: [String: String] = [
+            "HOME": "/Users/test",
+            "PATH": "/usr/bin:/bin",
+            "http_proxy": "http://127.0.0.1:49516",
+            "https_proxy": "http://127.0.0.1:49516",
+            "HTTP_PROXY": "http://127.0.0.1:49516",
+            "HTTPS_PROXY": "http://127.0.0.1:49516",
+            "ALL_PROXY": "socks5://127.0.0.1:49516",
+            "SSL_CERT_FILE": "/tmp/proxy_cert.pem",
+            "CURL_CA_BUNDLE": "/tmp/proxy_cert.pem",
+            "REQUESTS_CA_BUNDLE": "/tmp/proxy_cert.pem",
+            "ACPM_DOWNLOAD_PROXY": "http://127.0.0.1:9999",
+        ]
+
+        let clean = DaemonSupervisor.sanitizedDaemonEnvironment(base: base, configuredProxyURL: "  ")
+        #expect(clean["HOME"] == "/Users/test")
+        #expect(clean["PATH"] == "/usr/bin:/bin")
+        #expect(clean["http_proxy"] == nil)
+        #expect(clean["https_proxy"] == nil)
+        #expect(clean["HTTP_PROXY"] == nil)
+        #expect(clean["HTTPS_PROXY"] == nil)
+        #expect(clean["ALL_PROXY"] == nil)
+        #expect(clean["SSL_CERT_FILE"] == nil)
+        #expect(clean["CURL_CA_BUNDLE"] == nil)
+        #expect(clean["REQUESTS_CA_BUNDLE"] == nil)
+        #expect(clean["ACPM_DOWNLOAD_PROXY"] == nil)
+
+        let withProxy = DaemonSupervisor.sanitizedDaemonEnvironment(
+            base: base,
+            configuredProxyURL: "  socks5://127.0.0.1:7897  "
+        )
+        #expect(withProxy["HTTP_PROXY"] == nil)
+        #expect(withProxy["SSL_CERT_FILE"] == nil)
+        #expect(withProxy["ACPM_DOWNLOAD_PROXY"] == "socks5://127.0.0.1:7897")
+    }
+
     @Test func scansLocalMLXAndVadDirectoriesDeterministically() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("acpm-scanner-test-\(UUID().uuidString)")

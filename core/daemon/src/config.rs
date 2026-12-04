@@ -22,6 +22,8 @@ pub struct DaemonFileConfig {
     pub budget_tier: Option<BudgetTier>,
     #[serde(default)]
     pub budget_override_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_proxy: Option<String>,
     #[serde(default)]
     pub runtime_overrides: BTreeMap<String, PathBuf>,
     #[serde(default)]

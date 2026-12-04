@@ -63,7 +63,7 @@
 | `yanmo-correct-9b-cot` | `llm` | 高精度蒸馏 9B 思维链纠错模型（24 GB+ 推荐，支持 `<think>` 拆分与 KV 缓存） | [Happenmasss/yanmo-correct-9b-cot-mlx-8bit](https://huggingface.co/Happenmasss/yanmo-correct-9b-cot-mlx-8bit) |
 | `qwen3-asr-0.6b` | `asr` | 轻量多语种语音识别，适合 16 GB 机型与 LLM 协同热驻留 | MLX Community |
 | `qwen3-asr-1.7b` | `asr` | 高精度多语种与方言识别，适合 24 GB+ 统一内存主机 | MLX Community |
-| `sensevoice-small` | `asr` | 跨平台 CPU ONNX 多语种识别（中/粤/英/日/韩 int8），不占 GPU 显存，作轻量 CPU 离线备选（仅支持 `/v1/audio/transcriptions`，流式返回 `501`） | [csukuangfj/sherpa-onnx-sense-voice](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17) |
+| `sensevoice-small` | `asr` | 跨平台 CPU ONNX 多语种识别（中/粤/英/日/韩 int8），不占 GPU 显存，作轻量 CPU 离线备选（仅支持 `/v1/audio/transcriptions`，流式返回 `501`） | [csukuangfj/sherpa-onnx-sense-voice](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17) |
 | `qwen3-tts-0.6b` | `tts` | 轻量零样本音色克隆语音合成 | MLX Community |
 | `qwen3-tts-1.7b` | `tts` | 高质量音色克隆、指令可控合成（`instruct` / `VoiceDesign`） | MLX Community |
 | `speech-vad-pyannote` | `vad` | Pyannote Segmentation 3.0 CPU 语音活动检测（**随应用内置，开箱即用**） | `sherpa-onnx`（内置） |

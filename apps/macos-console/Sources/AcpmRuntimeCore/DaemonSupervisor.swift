@@ -134,6 +134,40 @@ public final class DaemonSupervisor: @unchecked Sendable {
         }
     }
 
+    public static func sanitizedDaemonEnvironment(
+        base: [String: String] = ProcessInfo.processInfo.environment,
+        configuredProxyURL: String? = nil
+    ) -> [String: String] {
+        var env = base
+        let ambientProxyAndCAVars = [
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "SSL_CERT_FILE",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "NODE_EXTRA_CA_CERTS",
+            "GIT_SSL_CAINFO",
+            "PIP_CERT",
+            "AWS_CA_BUNDLE",
+            "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
+            "npm_config_cafile",
+        ]
+        for key in ambientProxyAndCAVars {
+            env.removeValue(forKey: key)
+        }
+        let trimmedProxy = (configuredProxyURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedProxy.isEmpty {
+            env.removeValue(forKey: "ACPM_DOWNLOAD_PROXY")
+        } else {
+            env["ACPM_DOWNLOAD_PROXY"] = trimmedProxy
+        }
+        return env
+    }
+
     public func ensureRunning() async -> String? {
         if await isExistingDaemonHealthy() {
             return nil
@@ -146,6 +180,8 @@ public final class DaemonSupervisor: @unchecked Sendable {
         proc.executableURL = spec.executableURL
         proc.arguments = spec.arguments
         proc.currentDirectoryURL = spec.workingDirectoryURL
+        let configuredProxy = UserDefaults.standard.string(forKey: AppUpdater.proxyURLDefaultsKey)
+        proc.environment = Self.sanitizedDaemonEnvironment(configuredProxyURL: configuredProxy)
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
 

@@ -179,7 +179,7 @@ public final class AppUpdater {
 
     private static let autoCheckDefaultsKey = "acpm.autoCheckUpdates"
     private static let lastCheckAtDefaultsKey = "acpm.lastUpdateCheckAt"
-    private static let proxyURLDefaultsKey = "acpm.updateProxyURL"
+    public nonisolated static let proxyURLDefaultsKey = "acpm.updateProxyURL"
     private static let periodicCheckInterval: TimeInterval = 6 * 60 * 60
 
     public var state: AppUpdateState = .idle
@@ -222,7 +222,7 @@ public final class AppUpdater {
         self.bundle = bundle
         self.userDefaults = userDefaults
         self.currentVersion = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.2.4"
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.2.5"
 
         if userDefaults.object(forKey: Self.autoCheckDefaultsKey) == nil {
             userDefaults.set(true, forKey: Self.autoCheckDefaultsKey)

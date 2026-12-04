@@ -2544,6 +2544,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         runtime_cli_overrides.insert("onnx-cpu".to_string(), p);
     }
     let worker_sam2_script = args.worker_sam2_script.or(file_cfg.worker_sam2_script);
+    let env_download_proxy = std::env::var("ACPM_DOWNLOAD_PROXY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let download_proxy = file_cfg
+        .download_proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(env_download_proxy);
 
     let telemetry: Arc<dyn SystemTelemetry> = Arc::from(default_telemetry());
     let profile = telemetry.host_profile()?;
@@ -2567,6 +2578,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             model_overrides,
             budget_tier,
             budget_override_mb,
+            download_proxy,
             default_idle_timeout_override: args.default_idle_timeout_sec,
             queue_timeout: Duration::from_secs(30),
             startup_timeout: Duration::from_secs(120),
@@ -2845,6 +2857,7 @@ mod tests {
                 model_overrides: BTreeMap::new(),
                 budget_tier: BudgetTier::Balanced,
                 budget_override_mb: None,
+                download_proxy: None,
                 default_idle_timeout_override: None,
                 queue_timeout: Duration::from_secs(5),
                 startup_timeout: Duration::from_secs(5),

@@ -278,6 +278,14 @@ mod tests {
             assert_eq!(sv_var.compute_slot, acpm_protocol::ComputeSlot::Cpu);
             assert_eq!(sv_var.quant.as_deref(), Some("int8"));
             assert_eq!(sv_var.files.len(), 2);
+            assert_eq!(
+                sv_var.files[0].url,
+                "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/model.int8.onnx"
+            );
+            assert_eq!(
+                sv_var.files[1].url,
+                "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/tokens.txt"
+            );
         }
     }
 

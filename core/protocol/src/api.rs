@@ -955,6 +955,8 @@ pub struct SystemConfigResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mdns_base_url: Option<String>,
     pub http_base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_proxy: Option<String>,
     #[serde(default)]
     pub model_overrides: BTreeMap<String, ModelConfigOverrideSummary>,
 }
@@ -967,6 +969,10 @@ pub struct UpdateSystemConfigRequest {
     pub budget_override_mb: Option<u64>,
     #[serde(default)]
     pub clear_budget_override: bool,
+    #[serde(default)]
+    pub download_proxy: Option<String>,
+    #[serde(default)]
+    pub clear_download_proxy: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

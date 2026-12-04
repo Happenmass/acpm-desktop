@@ -38,6 +38,7 @@ pub struct SupervisorConfig {
     pub model_overrides: BTreeMap<String, ModelOverrideConfig>,
     pub budget_tier: BudgetTier,
     pub budget_override_mb: Option<u64>,
+    pub download_proxy: Option<String>,
     pub default_idle_timeout_override: Option<u64>,
     pub queue_timeout: Duration,
     pub startup_timeout: Duration,
@@ -76,6 +77,7 @@ struct SupervisorInner {
     events_tx: broadcast::Sender<SystemEvent>,
     budget_tier: RwLock<BudgetTier>,
     budget_override_mb: RwLock<Option<u64>>,
+    download_proxy: RwLock<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -146,8 +148,31 @@ impl RuntimeSupervisor {
                 events_tx,
                 budget_tier: RwLock::new(config.budget_tier),
                 budget_override_mb: RwLock::new(config.budget_override_mb),
+                download_proxy: RwLock::new(config.download_proxy),
             }),
         }
+    }
+
+    pub fn download_proxy(&self) -> Option<String> {
+        self.inner.download_proxy.read().unwrap().clone()
+    }
+
+    pub fn validate_download_proxy_url(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Download proxy URL must not be empty.".to_string());
+        }
+        let valid_scheme = ["http://", "https://", "socks5://", "socks5h://"]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix));
+        if !valid_scheme {
+            return Err(format!(
+                "Invalid download proxy '{trimmed}': expected lowercase http://, https://, socks5://, or socks5h:// URL."
+            ));
+        }
+        reqwest::Proxy::all(trimmed)
+            .map_err(|e| format!("Invalid download proxy '{trimmed}': {e}"))?;
+        Ok(trimmed.to_string())
     }
 
     pub fn registry(&self) -> &ModelRegistry {
@@ -230,6 +255,7 @@ impl RuntimeSupervisor {
             .unwrap_or_default();
         cfg.budget_tier = Some(*self.inner.budget_tier.read().unwrap());
         cfg.budget_override_mb = *self.inner.budget_override_mb.read().unwrap();
+        cfg.download_proxy = self.inner.download_proxy.read().unwrap().clone();
         cfg.runtime_overrides = self.runtimes().file_overrides_snapshot();
         cfg.sam2_python = None;
         cfg.model_overrides = self.inner.env.model_overrides.read().unwrap().clone();
@@ -277,6 +303,7 @@ impl RuntimeSupervisor {
             mdns_hostname,
             mdns_base_url,
             http_base_url,
+            download_proxy: self.download_proxy(),
             model_overrides,
         }
     }
@@ -288,6 +315,19 @@ impl RuntimeSupervisor {
         mdns_hostname: Option<String>,
         mdns_base_url: Option<String>,
     ) -> Result<SystemConfigResponse, String> {
+        let validated_proxy = if req.clear_download_proxy {
+            Some(None)
+        } else if let Some(raw) = req.download_proxy {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                Some(Some(Self::validate_download_proxy_url(trimmed)?))
+            }
+        } else {
+            None
+        };
+
         let new_tier = {
             let mut tier_guard = self.inner.budget_tier.write().unwrap();
             if let Some(t) = req.budget_tier {
@@ -304,6 +344,9 @@ impl RuntimeSupervisor {
             }
             *ov_guard
         };
+        if let Some(proxy_update) = validated_proxy {
+            *self.inner.download_proxy.write().unwrap() = proxy_update;
+        }
 
         let new_budget =
             compute_effective_budget(&self.inner.env.profile, new_tier, new_override);
@@ -978,6 +1021,7 @@ sys.exit(0)
                 model_overrides: overrides,
                 budget_tier: BudgetTier::Balanced,
                 budget_override_mb: Some(13000),
+                download_proxy: None,
                 default_idle_timeout_override: None,
                 queue_timeout: Duration::from_secs(10),
                 startup_timeout: Duration::from_secs(10),
@@ -1207,6 +1251,7 @@ sys.exit(0)
                 model_overrides: overrides,
                 budget_tier: BudgetTier::Balanced,
                 budget_override_mb: Some(12000),
+                download_proxy: None,
                 default_idle_timeout_override: None,
                 queue_timeout: Duration::from_secs(10),
                 startup_timeout: Duration::from_secs(10),
@@ -1275,6 +1320,7 @@ sys.exit(0)
                 model_overrides: BTreeMap::new(),
                 budget_tier: BudgetTier::Balanced,
                 budget_override_mb: None,
+                download_proxy: None,
                 default_idle_timeout_override: None,
                 queue_timeout: Duration::from_secs(5),
                 startup_timeout: Duration::from_secs(5),
@@ -1287,6 +1333,8 @@ sys.exit(0)
                     budget_tier: Some(BudgetTier::Eco),
                     budget_override_mb: None,
                     clear_budget_override: false,
+                    download_proxy: None,
+                    clear_download_proxy: false,
                 },
                 "http://127.0.0.1:18790".to_string(),
                 Some("acpm.local".to_string()),
@@ -1399,6 +1447,7 @@ sys.exit(0)
                 model_overrides: overrides,
                 budget_tier: BudgetTier::Balanced,
                 budget_override_mb: Some(12000),
+                download_proxy: None,
                 default_idle_timeout_override: None,
                 queue_timeout: Duration::from_secs(10),
                 startup_timeout: Duration::from_secs(10),
@@ -1648,6 +1697,7 @@ sys.exit(0)
                 model_overrides: overrides,
                 budget_tier: BudgetTier::Balanced,
                 budget_override_mb: Some(16000),
+                download_proxy: None,
                 default_idle_timeout_override: None,
                 queue_timeout: Duration::from_secs(10),
                 startup_timeout: Duration::from_secs(10),
@@ -1740,6 +1790,97 @@ sys.exit(0)
         assert_eq!(final_state, WorkerState::Stopped);
 
         supervisor.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn validates_and_persists_download_proxy_in_system_config() {
+        for valid in [
+            "http://127.0.0.1:7897",
+            "https://proxy.example.com:8443",
+            "socks5://127.0.0.1:7897",
+            "socks5h://127.0.0.1:1080",
+        ] {
+            assert!(
+                RuntimeSupervisor::validate_download_proxy_url(valid).is_ok(),
+                "expected valid proxy: {valid}"
+            );
+        }
+        for invalid in ["", "   ", "ftp://127.0.0.1:21", "HTTP://127.0.0.1:7897", "127.0.0.1:7897"] {
+            assert!(
+                RuntimeSupervisor::validate_download_proxy_url(invalid).is_err(),
+                "expected invalid proxy: {invalid}"
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!("acpm-sup-proxy-{}", Uuid::new_v4()));
+        let paths = RuntimePaths::from_data_dir(&tmp);
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let diagnostics = Arc::new(DiagnosticsStore::open(&paths.diagnostics_db));
+        let supervisor = RuntimeSupervisor::new(
+            ModelRegistry::embedded_default().unwrap(),
+            MockTelemetry::mac_16gb().host_profile().unwrap(),
+            paths.clone(),
+            Arc::new(MockTelemetry::mac_16gb()),
+            diagnostics,
+            SupervisorConfig {
+                runtime_cli_overrides: BTreeMap::new(),
+                runtime_file_overrides: BTreeMap::new(),
+                worker_sam2_script: None,
+                model_overrides: BTreeMap::new(),
+                budget_tier: BudgetTier::Balanced,
+                budget_override_mb: None,
+                download_proxy: None,
+                default_idle_timeout_override: None,
+                queue_timeout: Duration::from_secs(5),
+                startup_timeout: Duration::from_secs(5),
+            },
+        );
+
+        let err = supervisor
+            .update_system_config(
+                UpdateSystemConfigRequest {
+                    download_proxy: Some("ftp://127.0.0.1:21".to_string()),
+                    ..Default::default()
+                },
+                "http://127.0.0.1:18790".to_string(),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(err.contains("Invalid download proxy"));
+        assert_eq!(supervisor.download_proxy(), None);
+
+        let set_res = supervisor
+            .update_system_config(
+                UpdateSystemConfigRequest {
+                    download_proxy: Some("  socks5://127.0.0.1:7897  ".to_string()),
+                    ..Default::default()
+                },
+                "http://127.0.0.1:18790".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(set_res.download_proxy.as_deref(), Some("socks5://127.0.0.1:7897"));
+        let disk_cfg = DaemonFileConfig::load_if_exists(&paths.config_json).unwrap();
+        assert_eq!(disk_cfg.download_proxy.as_deref(), Some("socks5://127.0.0.1:7897"));
+
+        let clr_res = supervisor
+            .update_system_config(
+                UpdateSystemConfigRequest {
+                    clear_download_proxy: true,
+                    ..Default::default()
+                },
+                "http://127.0.0.1:18790".to_string(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(clr_res.download_proxy, None);
+        let disk_cfg2 = DaemonFileConfig::load_if_exists(&paths.config_json).unwrap();
+        assert_eq!(disk_cfg2.download_proxy, None);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

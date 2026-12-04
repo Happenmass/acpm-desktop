@@ -1376,6 +1376,7 @@ public struct SystemConfigResponse: Codable, Sendable, Equatable {
     public let mdnsHostname: String?
     public let mdnsBaseUrl: String?
     public let httpBaseUrl: String
+    public let downloadProxy: String?
     public let modelOverrides: [String: ModelConfigOverrideSummary]
 
     enum CodingKeys: String, CodingKey {
@@ -1389,6 +1390,7 @@ public struct SystemConfigResponse: Codable, Sendable, Equatable {
         case mdnsHostname = "mdns_hostname"
         case mdnsBaseUrl = "mdns_base_url"
         case httpBaseUrl = "http_base_url"
+        case downloadProxy = "download_proxy"
         case modelOverrides = "model_overrides"
     }
 
@@ -1403,6 +1405,7 @@ public struct SystemConfigResponse: Codable, Sendable, Equatable {
         mdnsHostname: String? = nil,
         mdnsBaseUrl: String? = nil,
         httpBaseUrl: String,
+        downloadProxy: String? = nil,
         modelOverrides: [String: ModelConfigOverrideSummary] = [:]
     ) {
         self.budgetTier = budgetTier
@@ -1415,6 +1418,7 @@ public struct SystemConfigResponse: Codable, Sendable, Equatable {
         self.mdnsHostname = mdnsHostname
         self.mdnsBaseUrl = mdnsBaseUrl
         self.httpBaseUrl = httpBaseUrl
+        self.downloadProxy = downloadProxy
         self.modelOverrides = modelOverrides
     }
 
@@ -1430,6 +1434,7 @@ public struct SystemConfigResponse: Codable, Sendable, Equatable {
         mdnsHostname = try c.decodeIfPresent(String.self, forKey: .mdnsHostname)
         mdnsBaseUrl = try c.decodeIfPresent(String.self, forKey: .mdnsBaseUrl)
         httpBaseUrl = try c.decode(String.self, forKey: .httpBaseUrl)
+        downloadProxy = try c.decodeIfPresent(String.self, forKey: .downloadProxy)
         modelOverrides = try c.decodeIfPresent([String: ModelConfigOverrideSummary].self, forKey: .modelOverrides) ?? [:]
     }
 }
@@ -1438,21 +1443,29 @@ public struct UpdateSystemConfigRequest: Codable, Sendable, Equatable {
     public let budgetTier: String?
     public let budgetOverrideMb: UInt64?
     public let clearBudgetOverride: Bool
+    public let downloadProxy: String?
+    public let clearDownloadProxy: Bool
 
     enum CodingKeys: String, CodingKey {
         case budgetTier = "budget_tier"
         case budgetOverrideMb = "budget_override_mb"
         case clearBudgetOverride = "clear_budget_override"
+        case downloadProxy = "download_proxy"
+        case clearDownloadProxy = "clear_download_proxy"
     }
 
     public init(
         budgetTier: String? = nil,
         budgetOverrideMb: UInt64? = nil,
-        clearBudgetOverride: Bool = false
+        clearBudgetOverride: Bool = false,
+        downloadProxy: String? = nil,
+        clearDownloadProxy: Bool = false
     ) {
         self.budgetTier = budgetTier
         self.budgetOverrideMb = budgetOverrideMb
         self.clearBudgetOverride = clearBudgetOverride
+        self.downloadProxy = downloadProxy
+        self.clearDownloadProxy = clearDownloadProxy
     }
 }
 

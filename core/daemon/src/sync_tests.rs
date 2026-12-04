@@ -117,6 +117,7 @@ fn setup_harness() -> TestHarness {
             model_overrides: BTreeMap::new(),
             budget_tier: BudgetTier::Balanced,
             budget_override_mb: None,
+            download_proxy: None,
             default_idle_timeout_override: None,
             queue_timeout: Duration::from_secs(5),
             startup_timeout: Duration::from_secs(5),

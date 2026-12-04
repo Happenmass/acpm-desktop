@@ -105,22 +105,52 @@ struct CompleteMarker {
 #[derive(Clone)]
 pub struct DownloadManager {
     supervisor: RuntimeSupervisor,
-    client: Client,
     tasks: Arc<Mutex<BTreeMap<String, Arc<DownloadEntry>>>>,
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(source) = current {
+        let text = source.to_string();
+        if !text.is_empty() && !parts.iter().any(|existing| existing.contains(&text)) {
+            parts.push(text);
+        }
+        current = source.source();
+    }
+    parts.join(": ")
 }
 
 impl DownloadManager {
     pub fn new(supervisor: RuntimeSupervisor) -> Self {
-        let client = Client::builder()
-            .user_agent("acpmd/0.1")
-            .connect_timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| Client::new());
         Self {
             supervisor,
-            client,
             tasks: Arc::new(Mutex::new(BTreeMap::new())),
         }
+    }
+
+    fn build_http_client(&self) -> Result<Client, String> {
+        let mut builder = Client::builder()
+            .user_agent(concat!("acpmd/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(20));
+
+        let configured_proxy = self.supervisor.download_proxy().or_else(|| {
+            std::env::var("ACPM_DOWNLOAD_PROXY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+
+        if let Some(proxy_url) = configured_proxy {
+            let proxy = reqwest::Proxy::all(&proxy_url)
+                .map_err(|e| format!("Invalid download proxy '{proxy_url}': {e}"))?
+                .no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+            builder = builder.proxy(proxy);
+        }
+
+        builder
+            .build()
+            .map_err(|e| format!("Failed creating HTTP client: {}", format_reqwest_error(&e)))
     }
 
     pub fn list_downloads(&self) -> Vec<ModelDownloadState> {
@@ -274,6 +304,17 @@ impl DownloadManager {
             return;
         }
 
+        let client = match self.build_http_client() {
+            Ok(c) => c,
+            Err(err_msg) => {
+                entry.update_and_emit(&self.supervisor, |st| {
+                    st.status = ModelDownloadStatus::Failed;
+                    st.error = Some(err_msg);
+                });
+                return;
+            }
+        };
+
         let mut completed_prefix_bytes = 0u64;
         for (idx, file_spec) in files.iter().enumerate() {
             if *cancel_rx.borrow() {
@@ -333,6 +374,7 @@ impl DownloadManager {
 
             let outcome = self
                 .download_single_file(
+                    &client,
                     &model_id,
                     file_spec,
                     &dest_path,
@@ -397,6 +439,7 @@ impl DownloadManager {
     #[allow(clippy::too_many_arguments)]
     async fn download_single_file(
         &self,
+        client: &Client,
         model_id: &str,
         file_spec: &ModelFile,
         dest_path: &Path,
@@ -419,7 +462,7 @@ impl DownloadManager {
         }
 
         if existing_len < file_spec.size {
-            let mut req_builder = self.client.get(&file_spec.url);
+            let mut req_builder = client.get(&file_spec.url);
             if existing_len > 0 {
                 req_builder = req_builder.header(header::RANGE, format!("bytes={existing_len}-"));
             }
@@ -431,8 +474,9 @@ impl DownloadManager {
                 Some(Ok(r)) => r,
                 Some(Err(e)) => {
                     return FileOutcome::Failed(format!(
-                        "HTTP request failed for '{}': {e}",
-                        file_spec.path
+                        "HTTP request failed for '{}': {}",
+                        file_spec.path,
+                        format_reqwest_error(&e)
                     ));
                 }
                 None => return FileOutcome::Cancelled,
@@ -501,7 +545,11 @@ impl DownloadManager {
                             }
                             Some(Err(e)) => {
                                 let _ = file.flush().await;
-                                return FileOutcome::Failed(format!("Download stream error for '{}': {e}", file_spec.path));
+                                return FileOutcome::Failed(format!(
+                                    "Download stream error for '{}': {}",
+                                    file_spec.path,
+                                    format_reqwest_error(&e)
+                                ));
                             }
                             None => break,
                         }
@@ -891,6 +939,7 @@ mod tests {
                 model_overrides: BTreeMap::<String, ModelOverrideConfig>::new(),
                 budget_tier: BudgetTier::Balanced,
                 budget_override_mb: None,
+                download_proxy: None,
                 default_idle_timeout_override: None,
                 queue_timeout: Duration::from_secs(5),
                 startup_timeout: Duration::from_secs(5),
@@ -1019,5 +1068,28 @@ mod tests {
         srv_handle.abort();
         supervisor.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn format_reqwest_error_includes_underlying_connect_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let err = Client::new()
+            .get(format!("http://{addr}/model.int8.onnx"))
+            .send()
+            .await
+            .unwrap_err();
+        let formatted = format_reqwest_error(&err);
+        let lower = formatted.to_ascii_lowercase();
+        assert!(
+            lower.contains("error sending request for url"),
+            "unexpected formatted error: {formatted}"
+        );
+        assert!(
+            lower.contains("connect") || lower.contains("refused") || lower.contains("os error"),
+            "expected underlying cause in formatted error, got: {formatted}"
+        );
     }
 }

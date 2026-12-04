@@ -141,6 +141,7 @@ struct SettingsView: View {
                                 proxyInput = ""
                                 proxyValidationError = nil
                                 updater.proxyURLString = ""
+                                Task { await viewModel.updateDownloadProxy("") }
                                 flashSaved($showProxySaved)
                             }
                             .controlSize(.small)
@@ -157,7 +158,7 @@ struct SettingsView: View {
                 } else {
                     Text(
                         updater.proxyURLString.isEmpty
-                            ? "当前：自动跟随 macOS 系统代理与 TUN（支持 http:// 或 socks5:// host:port）"
+                            ? "当前：自动跟随 macOS 系统代理与 TUN，用于软件更新与模型下载（支持 http:// 或 socks5:// host:port）"
                             : "当前指定代理：\(updater.proxyURLString)"
                     )
                     .font(.caption2)
@@ -779,6 +780,7 @@ struct SettingsView: View {
             proxyInput = trimmed
             proxyValidationError = nil
             viewModel.appUpdater.proxyURLString = trimmed
+            Task { await viewModel.updateDownloadProxy(trimmed) }
             flashSaved($showProxySaved)
         } catch {
             proxyValidationError = error.localizedDescription
