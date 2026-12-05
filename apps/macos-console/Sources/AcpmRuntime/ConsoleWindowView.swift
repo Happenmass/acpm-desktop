@@ -135,7 +135,7 @@ struct ConsoleWindowView: View {
             if let st = viewModel.status {
                 let usedGB = String(format: "%.1f", Double(st.used.totalMB) / 1024.0)
                 let budgetGB = String(format: "%.0f", Double(max(st.budget.totalMB, 1024)) / 1024.0)
-                return "\(usedGB) / \(budgetGB) GB 统一内存 · 活跃请求 \(st.activeRequests)"
+                return "\(usedGB) / \(budgetGB) GB 统一内存 · 活跃请求 \(viewModel.displayedActiveRequests)"
             }
             return "\(viewModel.hardwareRecommendation.ramGB) GB Apple Silicon"
         case .models:

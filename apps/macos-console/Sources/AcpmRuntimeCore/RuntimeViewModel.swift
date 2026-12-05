@@ -188,6 +188,8 @@ public final class RuntimeViewModel {
     private var eventsTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
     private var playgroundLLMTask: Task<Void, Never>?
+    private var activityTracker: ModelActivityTracker
+    private var activityExpiryTask: Task<Void, Never>?
     private var hasAttemptedAutoLaunch = false
     private var hasRunStartupSkillSync = false
 
@@ -198,7 +200,8 @@ public final class RuntimeViewModel {
         hardwareRecommendation: HardwareRecommendation = HardwareAdvisor.advise(),
         appUpdater: AppUpdater? = nil,
         skillSync: SkillSyncManager? = nil,
-        userDefaults: UserDefaults = .standard
+        userDefaults: UserDefaults = .standard,
+        runningReleaseDelay: Duration = .seconds(2)
     ) {
         self.daemonSupervisor = daemonSupervisor
         self.loginItem = loginItem
@@ -207,6 +210,7 @@ public final class RuntimeViewModel {
         self.appUpdater = appUpdater ?? AppUpdater(userDefaults: userDefaults)
         self.skillSync = skillSync ?? SkillSyncManager(userDefaults: userDefaults)
         self.userDefaults = userDefaults
+        self.activityTracker = ModelActivityTracker(holdDuration: runningReleaseDelay)
 
         let savedAppearance = userDefaults.string(forKey: Self.appearanceDefaultsKey)
             .flatMap(AppAppearance.init(rawValue:)) ?? .system
@@ -234,12 +238,19 @@ public final class RuntimeViewModel {
         }
     }
 
+    public func modelPresentation(for model: ModelStatusInfo) -> ModelPresentation {
+        activityTracker.presentation(for: model)
+    }
+
+    public var displayedActiveRequests: Int {
+        let reported = status?.activeRequests ?? 0
+        let runningModels = models.filter { modelPresentation(for: $0).effectiveState == "RUNNING" }.count
+        return max(reported, runningModels)
+    }
+
     public var statusBarVisualState: StatusBarVisualState {
         if !connected { return .offline }
-        let busyModels = models.contains {
-            let st = $0.state.uppercased()
-            return st == "RUNNING" || st == "LOADING" || st == "UNLOADING"
-        }
+        let busyModels = models.contains { modelPresentation(for: $0).isBusy }
         let busyDownloads = downloads.values.contains {
             $0.status == .downloading || $0.status == .verifying || $0.status == .queued
         }
@@ -351,6 +362,7 @@ public final class RuntimeViewModel {
         eventsTask = nil
         playgroundLLMTask?.cancel()
         playgroundLLMTask = nil
+        clearActivityTracking()
         appUpdater.stopPeriodicChecks()
     }
 
@@ -428,14 +440,21 @@ public final class RuntimeViewModel {
                 runtimesTask
             )
 
-            self.discovery = disc
-            self.status = nextStatus
-            self.models = nextModels
-            self.recentFailures = nextFailures
-            self.voices = nextVoices
-            self.batches = nextBatches
-            self.config = nextConfig
-            self.runtimes = nextRuntimes
+            if self.discovery != disc { self.discovery = disc }
+            if self.status != nextStatus { self.status = nextStatus }
+            if self.models != nextModels { self.models = nextModels }
+            if self.recentFailures != nextFailures { self.recentFailures = nextFailures }
+            if self.voices != nextVoices { self.voices = nextVoices }
+            if self.batches != nextBatches { self.batches = nextBatches }
+            if self.config != nextConfig { self.config = nextConfig }
+            if self.runtimes != nextRuntimes { self.runtimes = nextRuntimes }
+
+            var nextTracker = activityTracker
+            nextTracker.sync(models: nextModels)
+            if nextTracker != activityTracker {
+                activityTracker = nextTracker
+                scheduleActivityExpiryIfNeeded()
+            }
 
             let installedAsr = nextModels.filter { $0.capability == "asr" && $0.installed }
             if !installedAsr.isEmpty && !installedAsr.contains(where: { $0.id == playgroundSelectedAsrId }) {
@@ -481,9 +500,9 @@ public final class RuntimeViewModel {
             for dl in nextDownloads {
                 dlMap[dl.modelId] = dl
             }
-            self.downloads = dlMap
-            self.connected = true
-            self.lastErrorMessage = nil
+            if self.downloads != dlMap { self.downloads = dlMap }
+            if !self.connected { self.connected = true }
+            if self.lastErrorMessage != nil { self.lastErrorMessage = nil }
 
             var perModel: [String: UInt64] = [:]
             for m in nextModels where m.state != "STOPPED" && m.memory.totalMB > 0 {
@@ -494,32 +513,98 @@ public final class RuntimeViewModel {
                 self.memoryHistory.removeFirst(self.memoryHistory.count - 150)
             }
         } catch {
-            self.connected = false
-            self.lastErrorMessage = error.localizedDescription
+            clearActivityTracking()
+            if self.connected { self.connected = false }
+            let errorMessage = error.localizedDescription
+            if self.lastErrorMessage != errorMessage {
+                self.lastErrorMessage = errorMessage
+            }
+        }
+    }
+
+    private func clearActivityTracking() {
+        activityExpiryTask?.cancel()
+        activityExpiryTask = nil
+        if activityTracker.nextExpiryDate != nil {
+            activityTracker.clear()
+        }
+    }
+
+    private func scheduleActivityExpiryIfNeeded() {
+        activityExpiryTask?.cancel()
+        guard let expiry = activityTracker.nextExpiryDate else {
+            activityExpiryTask = nil
+            return
+        }
+        let delay = max(0.01, expiry.timeIntervalSinceNow)
+        activityExpiryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            var next = self.activityTracker
+            let expired = next.pruneExpired()
+            if next != self.activityTracker {
+                self.activityTracker = next
+            }
+            for modelId in expired {
+                if let model = self.models.first(where: { $0.id == modelId }),
+                   model.state.uppercased() == "WARM"
+                {
+                    self.appendLiveEvent(kind: "模型状态", summary: "\(modelId) -> WARM (\(model.memory.totalMB) MB)")
+                }
+            }
+            self.scheduleActivityExpiryIfNeeded()
         }
     }
 
     public func applySystemEvent(_ event: SystemEventEnvelope) {
         switch event {
         case .modelStateChanged(let modelId, let state, let memory, _):
+            let nextState = state.uppercased()
             if let idx = models.firstIndex(where: { $0.id == modelId }) {
                 let prev = models[idx]
-                models[idx] = ModelStatusInfo(
+                let prevState = prev.state.uppercased()
+                let nextIdleRemaining: UInt64?
+                if nextState == "WARM", prev.pinPolicy != "pinned", prev.idleTimeoutSec > 0 {
+                    nextIdleRemaining = prevState == "WARM" ? prev.idleRemainingSec : prev.idleTimeoutSec
+                } else {
+                    nextIdleRemaining = nil
+                }
+
+                let updated = ModelStatusInfo(
                     id: prev.id,
                     capability: prev.capability,
                     displayName: prev.displayName,
                     selectedVariant: prev.selectedVariant,
+                    runtimeId: prev.runtimeId,
                     installed: prev.installed,
-                    state: state,
+                    state: nextState,
                     pinPolicy: prev.pinPolicy,
                     idleTimeoutSec: prev.idleTimeoutSec,
-                    idleRemainingSec: state == "WARM" && prev.pinPolicy != "pinned" ? prev.idleTimeoutSec : nil,
+                    idleRemainingSec: nextIdleRemaining,
                     availableQuants: prev.availableQuants,
                     modelPath: prev.modelPath,
                     memory: memory
                 )
+                if updated != prev {
+                    models[idx] = updated
+                }
+
+                var nextTracker = activityTracker
+                let visualChanged = nextTracker.recordState(
+                    modelId: modelId,
+                    previousRawState: prev.state,
+                    newState: nextState
+                )
+                if nextTracker != activityTracker {
+                    activityTracker = nextTracker
+                    scheduleActivityExpiryIfNeeded()
+                }
+                if visualChanged {
+                    appendLiveEvent(kind: "模型状态", summary: "\(modelId) -> \(nextState) (\(memory.totalMB) MB)")
+                }
+            } else {
+                appendLiveEvent(kind: "模型状态", summary: "\(modelId) -> \(nextState) (\(memory.totalMB) MB)")
             }
-            appendLiveEvent(kind: "模型状态", summary: "\(modelId) -> \(state) (\(memory.totalMB) MB)")
 
         case .failureRecorded(let failure):
             recentFailures.removeAll { $0.requestId == failure.requestId && $0.timestampMs == failure.timestampMs }

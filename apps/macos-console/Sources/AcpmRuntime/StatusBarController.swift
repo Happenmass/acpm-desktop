@@ -18,6 +18,8 @@ final class StatusBarController: NSObject, NSWindowDelegate, NSPopoverDelegate {
     private var resignActiveObserver: NSObjectProtocol?
     private var workspaceAppActivateObserver: NSObjectProtocol?
     private var workspaceSpaceChangeObserver: NSObjectProtocol?
+    private var lastRenderedVisualState: StatusBarVisualState?
+    private var lastRenderedAppearance: AppAppearance?
 
     init(viewModel: RuntimeViewModel) {
         self.viewModel = viewModel
@@ -65,9 +67,6 @@ final class StatusBarController: NSObject, NSWindowDelegate, NSPopoverDelegate {
     private func observeStatusChanges() {
         withObservationTracking {
             _ = viewModel.statusBarVisualState
-            _ = viewModel.connected
-            _ = viewModel.isStartingDaemon
-            _ = viewModel.status?.activeRequests
             _ = viewModel.appearance
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
@@ -78,15 +77,22 @@ final class StatusBarController: NSObject, NSWindowDelegate, NSPopoverDelegate {
     }
 
     private func updateStatusItemAppearance() {
-        NSApp.appearance = viewModel.appearance.nsAppearance
-        popover.appearance = viewModel.appearance.nsAppearance
+        let appearance = viewModel.appearance
+        if appearance != lastRenderedAppearance {
+            lastRenderedAppearance = appearance
+            NSApp.appearance = appearance.nsAppearance
+            popover.appearance = appearance.nsAppearance
+        }
 
-        guard let button = statusItem.button else { return }
+        let visualState = viewModel.statusBarVisualState
+        guard visualState != lastRenderedVisualState, let button = statusItem.button else { return }
+        lastRenderedVisualState = visualState
+
         let symbolName: String
         let alpha: CGFloat
         let accessibilityText: String
 
-        switch viewModel.statusBarVisualState {
+        switch visualState {
         case .offline:
             symbolName = "waveform.slash"
             alpha = 0.55

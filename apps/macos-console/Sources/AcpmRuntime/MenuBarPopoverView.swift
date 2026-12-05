@@ -171,7 +171,7 @@ struct MenuBarPopoverView: View {
                     )
 
                     HStack(spacing: 10) {
-                        Label("活跃请求 \(status.activeRequests)", systemImage: "bolt.fill")
+                        Label("活跃请求 \(viewModel.displayedActiveRequests)", systemImage: "bolt.fill")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .contentTransition(.numericText())
@@ -258,7 +258,8 @@ struct MenuBarPopoverView: View {
                 ForEach(loaded) { model in
                     let isPending = viewModel.pendingModelIds.contains(model.id)
                     let isHovered = hoveredModelId == model.id
-                    let unified = AcpmTheme.unifiedStatus(installed: model.installed, state: model.state)
+                    let presentation = viewModel.modelPresentation(for: model)
+                    let unified = AcpmTheme.unifiedStatus(installed: model.installed, state: presentation.effectiveState)
 
                     HStack(spacing: AcpmTheme.Spacing.s) {
                         Image(systemName: AcpmTheme.capabilityIcon(model.capability))
@@ -274,16 +275,14 @@ struct MenuBarPopoverView: View {
                                 Text("\(model.memory.totalMB) MB")
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
-                                    .contentTransition(.numericText())
                                 if model.pinPolicy == "pinned" {
                                     Text("· 常驻")
                                         .font(.caption2)
                                         .foregroundStyle(.blue)
-                                } else if let rem = model.idleRemainingSec {
-                                    Text("· \(HardwareAdvisor.formatIdleCountdown(rem)) 后回收")
+                                } else if let rem = presentation.idleRemainingSec {
+                                    Text("· \(HardwareAdvisor.formatIdleCountdown(rem, compact: true)) 后回收")
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
-                                        .contentTransition(.numericText())
                                 }
                             }
                         }
@@ -295,7 +294,7 @@ struct MenuBarPopoverView: View {
                             color: unified.color,
                             pulsing: unified.isTransientPulsing
                         )
-                        .animation(.snappy, value: model.state)
+                        .animation(.snappy, value: presentation.effectiveState)
 
                         if isPending {
                             ProgressView()

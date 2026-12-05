@@ -22,6 +22,16 @@ struct AcpmRuntimeTests {
         #expect(HardwareAdvisor.formatIdleCountdown(1100) == "18m 20s")
         #expect(HardwareAdvisor.formatIdleCountdown(45) == "45s")
         #expect(HardwareAdvisor.formatIdleCountdown(3660) == "1h 1m")
+        #expect(HardwareAdvisor.formatIdleCountdown(1200, compact: true) == "20m")
+        #expect(HardwareAdvisor.formatIdleCountdown(1198, compact: true) == "20m")
+        #expect(HardwareAdvisor.formatIdleCountdown(1141, compact: true) == "20m")
+        #expect(HardwareAdvisor.formatIdleCountdown(1140, compact: true) == "19m")
+        #expect(HardwareAdvisor.formatIdleCountdown(61, compact: true) == "2m")
+        #expect(HardwareAdvisor.formatIdleCountdown(60, compact: true) == "1m")
+        #expect(HardwareAdvisor.formatIdleCountdown(59, compact: true) == "59s")
+        #expect(HardwareAdvisor.formatIdleCountdown(0, compact: true) == "0s")
+        #expect(HardwareAdvisor.formatIdleCountdown(3600, compact: true) == "1h 0m")
+        #expect(HardwareAdvisor.formatIdleCountdown(3660, compact: true) == "1h 1m")
         #expect(HardwareAdvisor.formatBytes(1_073_741_824) == "1.00 GB")
 
         let failure = DiagnosticFailure(
@@ -639,5 +649,195 @@ struct AcpmRuntimeTests {
         vm.playgroundTTSMatchedClipId = "c_001"
         vm.playgroundTTSMatchedScore = 0.875
         #expect(vm.playgroundTTSMatchedClipId == "c_001")
+    }
+
+    @Test func modelActivityTrackerHoldsBusyAcrossRapidTransitionsWithoutSleep() {
+        var tracker = ModelActivityTracker(holdDuration: .seconds(2))
+        let t0 = Date(timeIntervalSince1970: 1_000)
+
+        func makeModel(state: String, pinPolicy: String = "auto", remaining: UInt64? = 1200) -> ModelStatusInfo {
+            ModelStatusInfo(
+                id: "qwen3-asr-1.7b",
+                capability: "asr",
+                displayName: "Qwen3 ASR 1.7B",
+                selectedVariant: "darwin-arm64-mlx-8bit",
+                runtimeId: "mlx-swift",
+                installed: true,
+                state: state,
+                pinPolicy: pinPolicy,
+                idleTimeoutSec: 1200,
+                idleRemainingSec: remaining,
+                memory: ResourceVectorDTO(unifiedMB: 2400)
+            )
+        }
+
+        // WARM -> RUNNING triggers visual change and sets hold.
+        #expect(tracker.recordState(modelId: "qwen3-asr-1.7b", previousRawState: "WARM", newState: "RUNNING", now: t0) == true)
+        let runningPres = tracker.presentation(for: makeModel(state: "RUNNING", remaining: nil), now: t0)
+        #expect(runningPres.effectiveState == "RUNNING")
+        #expect(runningPres.idleRemainingSec == nil)
+        #expect(runningPres.isBusy == true)
+
+        // Rapid RUNNING -> WARM (at t0 + 0.2s) holds busy without visual change.
+        let t1 = t0.addingTimeInterval(0.2)
+        #expect(tracker.recordState(modelId: "qwen3-asr-1.7b", previousRawState: "RUNNING", newState: "WARM", now: t1) == false)
+        let heldWarm = makeModel(state: "WARM", remaining: 1200)
+        let heldPres = tracker.presentation(for: heldWarm, now: t1.addingTimeInterval(1.0))
+        #expect(heldPres.effectiveState == "RUNNING")
+        #expect(heldPres.idleRemainingSec == nil)
+        #expect(heldPres.isBusy == true)
+
+        // Polling sync with WARM preserves active hold until expiry.
+        tracker.sync(models: [heldWarm], now: t1.addingTimeInterval(1.0))
+        #expect(tracker.presentation(for: heldWarm, now: t1.addingTimeInterval(1.5)).effectiveState == "RUNNING")
+
+        // Next chunk RUNNING extends hold without visual flip.
+        let t2 = t1.addingTimeInterval(1.5)
+        #expect(tracker.recordState(modelId: "qwen3-asr-1.7b", previousRawState: "WARM", newState: "RUNNING", now: t2) == false)
+
+        // After hold expires past t2 + 2.0s, presentation reveals authoritative server countdown (Some or nil).
+        let tExpired = t2.addingTimeInterval(2.1)
+        #expect(tracker.pruneExpired(now: tExpired) == ["qwen3-asr-1.7b"])
+        let settledWithCountdown = tracker.presentation(for: makeModel(state: "WARM", remaining: 1198), now: tExpired)
+        #expect(settledWithCountdown.effectiveState == "WARM")
+        #expect(settledWithCountdown.idleRemainingSec == 1198)
+        #expect(settledWithCountdown.isBusy == false)
+
+        let settledAsrStream = tracker.presentation(for: makeModel(state: "WARM", remaining: nil), now: tExpired)
+        #expect(settledAsrStream.effectiveState == "WARM")
+        #expect(settledAsrStream.idleRemainingSec == nil)
+
+        // Terminal states (UNLOADING / STOPPED) clear active holds immediately.
+        #expect(tracker.recordState(modelId: "qwen3-asr-1.7b", previousRawState: "WARM", newState: "RUNNING", now: tExpired) == true)
+        #expect(tracker.recordState(modelId: "qwen3-asr-1.7b", previousRawState: "RUNNING", newState: "WARM", now: tExpired.addingTimeInterval(0.1)) == false)
+        #expect(tracker.recordState(modelId: "qwen3-asr-1.7b", previousRawState: "WARM", newState: "UNLOADING", now: tExpired.addingTimeInterval(0.2)) == true)
+        #expect(tracker.nextExpiryDate == nil)
+        #expect(tracker.presentation(for: makeModel(state: "STOPPED", remaining: nil), now: tExpired.addingTimeInterval(0.3)).effectiveState == "STOPPED")
+    }
+
+    @Test @MainActor func viewModelStabilizesPresentationAndEventsDuringStreaming() async throws {
+        let vm = RuntimeViewModel(runningReleaseDelay: .milliseconds(120))
+        vm.connected = true
+        let initialModel = ModelStatusInfo(
+            id: "qwen3-asr-1.7b",
+            capability: "asr",
+            displayName: "Qwen3 ASR 1.7B",
+            selectedVariant: "darwin-arm64-mlx-8bit",
+            runtimeId: "mlx-swift",
+            installed: true,
+            state: "WARM",
+            pinPolicy: "auto",
+            idleTimeoutSec: 1200,
+            idleRemainingSec: 900,
+            memory: ResourceVectorDTO(unifiedMB: 2400)
+        )
+        vm.models = [initialModel]
+        vm.status = SystemStatusResponse(
+            platform: "darwin-arm64",
+            pid: 100,
+            budget: ResourceVectorDTO(unifiedMB: 16000),
+            used: ResourceVectorDTO(unifiedMB: 2400),
+            memoryPressure: "normal",
+            thermalState: "nominal",
+            loadedModels: [initialModel],
+            activeRequests: 0,
+            queuedRequests: 0,
+            callerCounts: [:]
+        )
+
+        // WARM -> WARM preserves existing countdown rather than resetting to 1200s.
+        vm.applySystemEvent(.modelStateChanged(
+            modelId: "qwen3-asr-1.7b",
+            state: "WARM",
+            memory: ResourceVectorDTO(unifiedMB: 2400),
+            tsMs: 100
+        ))
+        #expect(vm.models.first?.idleRemainingSec == 900)
+        #expect(vm.liveEvents.isEmpty)
+
+        // Transition to RUNNING updates presentation, marks busy, and preserves runtimeId.
+        vm.applySystemEvent(.modelStateChanged(
+            modelId: "qwen3-asr-1.7b",
+            state: "RUNNING",
+            memory: ResourceVectorDTO(unifiedMB: 2500),
+            tsMs: 200
+        ))
+        let runningModel = try #require(vm.models.first)
+        #expect(runningModel.runtimeId == "mlx-swift")
+        #expect(vm.modelPresentation(for: runningModel).effectiveState == "RUNNING")
+        #expect(vm.modelPresentation(for: runningModel).idleRemainingSec == nil)
+        #expect(vm.statusBarVisualState == .busy)
+        #expect(vm.displayedActiveRequests == 1)
+        let eventsAfterRun = vm.liveEvents.count
+        #expect(eventsAfterRun == 1)
+
+        // Rapid WARM <-> RUNNING between chunks keeps presentation busy with zero extra liveEvents.
+        vm.applySystemEvent(.modelStateChanged(
+            modelId: "qwen3-asr-1.7b",
+            state: "WARM",
+            memory: ResourceVectorDTO(unifiedMB: 2500),
+            tsMs: 250
+        ))
+        let warmRaw = try #require(vm.models.first)
+        #expect(warmRaw.state == "WARM")
+        #expect(vm.modelPresentation(for: warmRaw).effectiveState == "RUNNING")
+        #expect(vm.modelPresentation(for: warmRaw).idleRemainingSec == nil)
+        #expect(vm.statusBarVisualState == .busy)
+        #expect(vm.liveEvents.count == eventsAfterRun)
+
+        vm.applySystemEvent(.modelStateChanged(
+            modelId: "qwen3-asr-1.7b",
+            state: "RUNNING",
+            memory: ResourceVectorDTO(unifiedMB: 2520),
+            tsMs: 300
+        ))
+        #expect(vm.liveEvents.count == eventsAfterRun)
+
+        // After final WARM event and hold expiry, presentation settles cleanly back to WARM.
+        vm.applySystemEvent(.modelStateChanged(
+            modelId: "qwen3-asr-1.7b",
+            state: "WARM",
+            memory: ResourceVectorDTO(unifiedMB: 2520),
+            tsMs: 350
+        ))
+        try await Task.sleep(for: .milliseconds(250))
+        let settledRaw = try #require(vm.models.first)
+        #expect(vm.modelPresentation(for: settledRaw).effectiveState == "WARM")
+        #expect(vm.modelPresentation(for: settledRaw).idleRemainingSec == 1200)
+        #expect(vm.statusBarVisualState == .idle)
+        #expect(vm.displayedActiveRequests == 0)
+        #expect(vm.liveEvents.count == eventsAfterRun + 1)
+
+        // Terminal state immediately interrupts any active hold.
+        vm.applySystemEvent(.modelStateChanged(
+            modelId: "qwen3-asr-1.7b",
+            state: "RUNNING",
+            memory: ResourceVectorDTO(unifiedMB: 2520),
+            tsMs: 700
+        ))
+        vm.applySystemEvent(.modelStateChanged(
+            modelId: "qwen3-asr-1.7b",
+            state: "WARM",
+            memory: ResourceVectorDTO(unifiedMB: 2520),
+            tsMs: 720
+        ))
+        vm.applySystemEvent(.modelStateChanged(
+            modelId: "qwen3-asr-1.7b",
+            state: "UNLOADING",
+            memory: ResourceVectorDTO(unifiedMB: 0),
+            tsMs: 740
+        ))
+        let unloadingRaw = try #require(vm.models.first)
+        #expect(vm.modelPresentation(for: unloadingRaw).effectiveState == "UNLOADING")
+        #expect(vm.modelPresentation(for: unloadingRaw).idleRemainingSec == nil)
+        vm.applySystemEvent(.modelStateChanged(
+            modelId: "qwen3-asr-1.7b",
+            state: "STOPPED",
+            memory: ResourceVectorDTO(unifiedMB: 0),
+            tsMs: 760
+        ))
+        let stoppedRaw = try #require(vm.models.first)
+        #expect(vm.modelPresentation(for: stoppedRaw).effectiveState == "STOPPED")
+        #expect(vm.statusBarVisualState == .idle)
     }
 }

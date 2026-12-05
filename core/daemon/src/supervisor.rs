@@ -1730,13 +1730,13 @@ sys.exit(0)
         *pressure.lock().unwrap() = acpm_protocol::MemoryPressure::Critical;
         supervisor.run_reaper_cycle().await;
 
-        let mid_state = supervisor
+        let mid_model = supervisor
             .list_models_status()
             .into_iter()
             .find(|m| m.id == "qwen3-asr-1.7b")
-            .unwrap()
-            .state;
-        assert_eq!(mid_state, WorkerState::Warm);
+            .unwrap();
+        assert_eq!(mid_model.state, WorkerState::Warm);
+        assert_eq!(mid_model.idle_remaining_sec, None);
         let stdin_contents = std::fs::read_to_string(&stdin_log).unwrap_or_default();
         assert!(!stdin_contents.contains("trim_cache"));
 
@@ -1775,6 +1775,13 @@ sys.exit(0)
             )
             .await
             .unwrap();
+        let closed_model = supervisor
+            .list_models_status()
+            .into_iter()
+            .find(|m| m.id == "qwen3-asr-1.7b")
+            .unwrap();
+        assert_eq!(closed_model.state, WorkerState::Warm);
+        assert!(closed_model.idle_remaining_sec.is_some());
         supervisor
             .inner
             .env

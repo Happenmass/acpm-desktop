@@ -26,7 +26,7 @@ struct OverviewTabView: View {
                     )
                     kpiCard(
                         title: "并发 / 排队请求",
-                        value: "\(status.activeRequests) / \(status.queuedRequests)",
+                        value: "\(viewModel.displayedActiveRequests) / \(status.queuedRequests)",
                         subtitle: "交互请求可随时抢占批量",
                         icon: "bolt.fill",
                         color: .teal

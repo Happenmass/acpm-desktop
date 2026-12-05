@@ -194,9 +194,10 @@ private struct ModelListRow: View {
     }
 
     var body: some View {
+        let presentation = viewModel.modelPresentation(for: model)
         let unified = AcpmTheme.unifiedStatus(
             installed: model.installed,
-            state: model.state,
+            state: presentation.effectiveState,
             downloadStatus: downloadState?.status
         )
         HStack(spacing: AcpmTheme.Spacing.m) {
@@ -211,11 +212,10 @@ private struct ModelListRow: View {
                     Text(verbatim: compactMetadata)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                    if let rem = model.idleRemainingSec, model.state == "WARM", model.pinPolicy != "pinned" {
-                        Text(verbatim: "· \(HardwareAdvisor.formatIdleCountdown(rem)) 后回收")
+                    if let rem = presentation.idleRemainingSec {
+                        Text(verbatim: "· \(HardwareAdvisor.formatIdleCountdown(rem, compact: true)) 后回收")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
-                            .contentTransition(.numericText())
                     }
                 }
 
@@ -342,9 +342,10 @@ private struct ModelInspectorView: View {
     private let timeoutPresets = [1, 3, 5, 10, 20, 30, 60]
 
     var body: some View {
+        let presentation = viewModel.modelPresentation(for: model)
         let unified = AcpmTheme.unifiedStatus(
             installed: model.installed,
-            state: model.state,
+            state: presentation.effectiveState,
             downloadStatus: downloadState?.status
         )
         let isPending = viewModel.pendingModelIds.contains(model.id)
@@ -377,7 +378,7 @@ private struct ModelInspectorView: View {
                             .font(.callout.monospacedDigit())
                             .contentTransition(.numericText())
                     }
-                    if let rem = model.idleRemainingSec, model.pinPolicy != "pinned" {
+                    if let rem = presentation.idleRemainingSec {
                         LabeledContent("回收倒计时") {
                             Text(HardwareAdvisor.formatIdleCountdown(rem))
                                 .font(.callout.monospacedDigit())

@@ -560,10 +560,11 @@ impl WorkerPool {
             Err(rx) => return WarmLookup::WaitStartup(rx),
         };
 
-        let (state, emit_mem) = {
+        let (emit_state, emit_mem) = {
             let mut st = worker.mutable.lock().unwrap();
             match st.state {
                 WorkerState::Warm | WorkerState::Running => {
+                    let prev_state = st.state;
                     if mark_running {
                         st.in_flight += 1;
                         st.state = WorkerState::Running;
@@ -573,7 +574,12 @@ impl WorkerPool {
                         .actual_memory
                         .clone()
                         .unwrap_or_else(|| worker.variant.footprint.clone());
-                    (Some(st.state), mem)
+                    let next_emit = if mark_running && prev_state != WorkerState::Running {
+                        Some(st.state)
+                    } else {
+                        None
+                    };
+                    (next_emit, mem)
                 }
                 WorkerState::Starting | WorkerState::Loading | WorkerState::Unloading => {
                     return WarmLookup::WaitTransition;
@@ -584,10 +590,8 @@ impl WorkerPool {
             }
         };
 
-        if mark_running {
-            if let Some(s) = state {
-                self.emit_model_state(&worker.model_id, s, emit_mem);
-            }
+        if let Some(s) = emit_state {
+            self.emit_model_state(&worker.model_id, s, emit_mem);
         }
 
         WarmLookup::Leased(WorkerLease {
@@ -1377,9 +1381,11 @@ impl WorkerPool {
             match entry {
                 PoolEntry::Active(w) => {
                     let st = w.mutable.lock().unwrap();
+                    let has_stream = has_live_asr_stream(&st, now_ms);
                     let remaining = if st.state == WorkerState::Warm
                         && st.pin_policy != PinPolicy::Pinned
                         && st.idle_timeout_sec > 0
+                        && !has_stream
                     {
                         let elapsed =
                             (now_ms.saturating_sub(st.last_active_at_ms).max(0) / 1000) as u64;

@@ -58,7 +58,17 @@ public enum HardwareAdvisor {
         )
     }
 
-    public static func formatIdleCountdown(_ seconds: UInt64) -> String {
+    public static func formatIdleCountdown(_ seconds: UInt64, compact: Bool = false) -> String {
+        if compact {
+            if seconds < 60 {
+                return "\(seconds)s"
+            }
+            let totalMinutes = (seconds + 59) / 60
+            if totalMinutes >= 60 {
+                return "\(totalMinutes / 60)h \(totalMinutes % 60)m"
+            }
+            return "\(totalMinutes)m"
+        }
         if seconds >= 3600 {
             let h = seconds / 3600
             let m = (seconds % 3600) / 60
