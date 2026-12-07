@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acpm-pal"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "acpm-protocol",
  "libc",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "acpm-protocol"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "acpm-registry"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "acpm-pal",
  "acpm-protocol",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "acpm-scheduler"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "acpm-protocol",
  "thiserror",
@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "acpm-worker-speech"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "acpm-pal",
  "acpm-protocol",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "acpmd"
-version = "0.2.7"
+version = "0.2.8"
 dependencies = [
  "acpm-pal",
  "acpm-protocol",

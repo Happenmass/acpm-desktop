@@ -190,7 +190,7 @@ public final class SkillSyncManager {
         self.overrideBundledSkillURL = bundledSkillDirectory
 
         let fallbackVersion = (bundle.infoDictionary?["CFBundleShortVersionString"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.2.7"
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "0.2.8"
         self.bundledVersion = appVersion?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             ? appVersion!.trimmingCharacters(in: .whitespacesAndNewlines)
             : fallbackVersion
