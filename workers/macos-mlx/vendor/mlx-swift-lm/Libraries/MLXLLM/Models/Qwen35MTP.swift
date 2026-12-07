@@ -69,7 +69,7 @@ final class Qwen35MTPPredictor: Module {
     }
 }
 
-public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+public final class Qwen35MTPDraftModel: Module, ChunkedResumableMTPDrafterModel {
     public let configuration: Qwen35TextConfiguration
     public let maximumBlockSize: Int? = 2
     public let requiresSharedTargetKV = false
@@ -143,35 +143,124 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
         MTPDrafterState(cache: mtp.newCache())
     }
 
+    public func advanceDrafterChunk(
+        target: any LanguageModel,
+        chunkTokens: MLXArray,
+        chunkTargetHidden: MLXArray,
+        incomingBoundaryHidden: MLXArray?,
+        positionDeltas _: MLXArray?,
+        state: inout MTPDrafterState
+    ) -> MLXArray? {
+        let chunk = normalizedMTPTokenBatch(chunkTokens)
+        let chunkLength = chunk.dim(-1)
+        guard chunkLength > 0,
+            chunkTargetHidden.dim(1) >= chunkLength,
+            state.proposalAppended == 0,
+            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+        else { return nil }
+
+        let nextBoundary = contiguous(
+            chunkTargetHidden[0..., (chunkLength - 1) ..< chunkLength, 0...])
+        let (targetEmbedTokens, _) = targetEmbeddingAndHead(target)
+        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+
+        if let incomingBoundaryHidden {
+            guard incomingBoundaryHidden.dim(1) == 1 else { return nil }
+            let hiddens: MLXArray
+            if chunkLength == 1 {
+                hiddens = incomingBoundaryHidden
+            } else {
+                hiddens = concatenated(
+                    [incomingBoundaryHidden, chunkTargetHidden[0..., ..<(chunkLength - 1), 0...]],
+                    axis: 1)
+            }
+            _ = mtp(
+                inputsEmbeds: inputEmbedding(chunk),
+                hiddenStates: hiddens,
+                cache: state.cache,
+                positionOffset: state.nextPosition)
+            state.nextPosition += chunkLength
+        } else {
+            guard state.nextPosition == 0 else { return nil }
+            if chunkLength > 1 {
+                let shiftedTokens = chunk[0..., 1...]
+                let hiddens = chunkTargetHidden[0..., ..<(chunkLength - 1), 0...]
+                _ = mtp(
+                    inputsEmbeds: inputEmbedding(shiftedTokens),
+                    hiddenStates: hiddens,
+                    cache: state.cache,
+                    positionOffset: 0)
+                state.nextPosition = chunkLength - 1
+            }
+        }
+
+        state.seedToken = nil
+        state.seedHidden = nil
+        state.proposalAppended = 0
+        guard state.cache.allSatisfy({ $0.offset == state.nextPosition }) else {
+            return nil
+        }
+        return nextBoundary
+    }
+
+    public func primeDrafterBonus(
+        target: any LanguageModel,
+        bonusToken: MLXArray,
+        boundaryHidden: MLXArray,
+        positionDeltas _: MLXArray?,
+        state: inout MTPDrafterState,
+        sampler: any LogitSampler
+    ) -> Bool {
+        guard boundaryHidden.dim(1) == 1,
+            state.proposalAppended == 0,
+            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+        else { return false }
+
+        let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
+        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+        let bonus = normalizedMTPColumn(bonusToken)
+        let mtpHidden = mtp(
+            inputsEmbeds: inputEmbedding(bonus),
+            hiddenStates: boundaryHidden,
+            cache: state.cache,
+            positionOffset: state.nextPosition)
+        state.nextPosition += 1
+        state.seedHidden = contiguous(mtpHidden[0..., (-1)..., 0...])
+        state.seedToken = sampleMTPSeed(
+            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+            lmHead: lmHead, sampler: sampler)
+        state.proposalAppended = 0
+        return state.cache.allSatisfy { $0.offset == state.nextPosition }
+    }
+
     public func prepareDrafterState(
         target: any LanguageModel,
         promptTokens: MLXArray,
         targetHidden: MLXArray,
         firstBonus: MLXArray,
-        positionDeltas _: MLXArray?,
+        positionDeltas: MLXArray?,
         state: inout MTPDrafterState,
         sampler: any LogitSampler
     ) {
-        let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
-        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
         let prompt = normalizedMTPTokenBatch(promptTokens)
-        let bonus = normalizedMTPColumn(firstBonus)
         guard prompt.dim(-1) > 0 else { return }
-
-        let shifted = concatenated([prompt[0..., 1...], bonus], axis: 1)
-        let hidden = targetHidden[0..., ..<shifted.dim(1), 0...]
         state.nextPosition = 0
-        let mtpHidden = mtp(
-            inputsEmbeds: inputEmbedding(shifted),
-            hiddenStates: hidden,
-            cache: state.cache,
-            positionOffset: 0)
-        state.nextPosition = shifted.dim(1)
-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
-        state.seedToken = sampleMTPSeed(
-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
-            lmHead: lmHead, sampler: sampler)
-        state.proposalAppended = 0
+        guard
+            let boundary = advanceDrafterChunk(
+                target: target,
+                chunkTokens: prompt,
+                chunkTargetHidden: targetHidden,
+                incomingBoundaryHidden: nil,
+                positionDeltas: positionDeltas,
+                state: &state)
+        else { return }
+        _ = primeDrafterBonus(
+            target: target,
+            bonusToken: firstBonus,
+            boundaryHidden: boundary,
+            positionDeltas: positionDeltas,
+            state: &state,
+            sampler: sampler)
     }
 
     public func finalizeDrafterState(
@@ -194,35 +283,26 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
         suffixTargetHidden: MLXArray,
         targetBoundaryHidden: MLXArray,
         firstBonus: MLXArray,
-        positionDeltas _: MLXArray?,
+        positionDeltas: MLXArray?,
         state: inout MTPDrafterState,
         sampler: any LogitSampler
     ) -> Bool {
-        let suffix = normalizedMTPTokenBatch(suffixTokens)
-        let suffixLength = suffix.dim(-1)
-        guard suffixLength > 0,
-            suffixTargetHidden.dim(1) >= suffixLength,
-            targetBoundaryHidden.dim(1) == 1,
-            state.proposalAppended == 0,
-            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+        guard
+            let nextBoundary = advanceDrafterChunk(
+                target: target,
+                chunkTokens: suffixTokens,
+                chunkTargetHidden: suffixTargetHidden,
+                incomingBoundaryHidden: targetBoundaryHidden,
+                positionDeltas: positionDeltas,
+                state: &state)
         else { return false }
-
-        let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
-        let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
-        let tokens = concatenated(
-            [suffix, normalizedMTPColumn(firstBonus)], axis: 1)
-        let hiddens = concatenated(
-            [targetBoundaryHidden, suffixTargetHidden[0..., ..<suffixLength, 0...]], axis: 1)
-        let mtpHidden = mtp(
-            inputsEmbeds: inputEmbedding(tokens), hiddenStates: hiddens,
-            cache: state.cache, positionOffset: state.nextPosition)
-        state.nextPosition += tokens.dim(1)
-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
-        state.seedToken = sampleMTPSeed(
-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
-            lmHead: lmHead, sampler: sampler)
-        state.proposalAppended = 0
-        return state.cache.allSatisfy { $0.offset == state.nextPosition }
+        return primeDrafterBonus(
+            target: target,
+            bonusToken: firstBonus,
+            boundaryHidden: nextBoundary,
+            positionDeltas: positionDeltas,
+            state: &state,
+            sampler: sampler)
     }
 
     public func draftBlock(
@@ -327,7 +407,7 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
             cache: state.cache,
             positionOffset: state.nextPosition)
         state.nextPosition += committedTokens.dim(1)
-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+        state.seedHidden = contiguous(mtpHidden[0..., (-1)..., 0...])
         state.seedToken = sampleMTPSeed(
             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
             lmHead: lmHead, sampler: sampler)

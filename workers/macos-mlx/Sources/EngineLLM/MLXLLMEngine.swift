@@ -56,25 +56,28 @@ private struct TransformersTokenizerLoader: MLXLMCommon.TokenizerLoader {
     }
 }
 
-private final class PrefixCacheEntry {
+final class PrefixCacheEntry {
     let key: String
     let enableThinking: Bool
     let prefixTokens: [Int]
     let cache: [KVCache]
     let mtpContinuation: MTPDrafterContinuation?
+    let estimatedBytes: Int
 
     init(
         key: String,
         enableThinking: Bool,
         prefixTokens: [Int],
         cache: [KVCache],
-        mtpContinuation: MTPDrafterContinuation? = nil
+        mtpContinuation: MTPDrafterContinuation? = nil,
+        estimatedBytes: Int = 0
     ) {
         self.key = key
         self.enableThinking = enableThinking
         self.prefixTokens = prefixTokens
         self.cache = cache
         self.mtpContinuation = mtpContinuation
+        self.estimatedBytes = max(0, estimatedBytes)
     }
 }
 
@@ -83,16 +86,20 @@ private struct SendableDrafterBox: @unchecked Sendable {
 }
 
 /// Thread-safe only when accessed inside `ModelContainer.perform` (which serializes context access).
-private final class PrefixCacheBox: @unchecked Sendable {
+final class PrefixCacheBox: @unchecked Sendable {
     private let maxSlots: Int
+    private let maxTotalBytes: Int
     private var entries: [String: PrefixCacheEntry] = [:]
     private var lruOrder: [String] = []
+    private var totalBytes: Int = 0
 
-    init(maxSlots: Int) {
+    init(maxSlots: Int, maxTotalBytes: Int = 512 * 1024 * 1024) {
         self.maxSlots = max(1, maxSlots)
+        self.maxTotalBytes = max(1, maxTotalBytes)
     }
 
     var count: Int { entries.count }
+    var currentTotalBytes: Int { totalBytes }
 
     func get(_ key: String) -> PrefixCacheEntry? {
         guard let entry = entries[key] else { return nil }
@@ -101,19 +108,33 @@ private final class PrefixCacheBox: @unchecked Sendable {
         return entry
     }
 
-    func put(_ entry: PrefixCacheEntry) {
-        if entries[entry.key] == nil, lruOrder.count >= maxSlots {
+    @discardableResult
+    func put(_ entry: PrefixCacheEntry) -> Bool {
+        guard entry.estimatedBytes <= maxTotalBytes else {
+            return false
+        }
+        if let existing = entries.removeValue(forKey: entry.key) {
+            totalBytes = max(0, totalBytes - existing.estimatedBytes)
+            lruOrder.removeAll { $0 == entry.key }
+        }
+        while !lruOrder.isEmpty,
+              entries.count >= maxSlots || (totalBytes + entry.estimatedBytes) > maxTotalBytes
+        {
             let evicted = lruOrder.removeFirst()
-            entries.removeValue(forKey: evicted)
+            if let removed = entries.removeValue(forKey: evicted) {
+                totalBytes = max(0, totalBytes - removed.estimatedBytes)
+            }
         }
         entries[entry.key] = entry
-        lruOrder.removeAll { $0 == entry.key }
+        totalBytes += entry.estimatedBytes
         lruOrder.append(entry.key)
+        return true
     }
 
     func clear() {
         entries.removeAll()
         lruOrder.removeAll()
+        totalBytes = 0
     }
 }
 
@@ -129,11 +150,52 @@ public actor MLXLLMEngine: LLMEngine {
     private var mtpBlockSize: Int = 2
     private let prefixCacheBox: PrefixCacheBox
     private let maxCacheSlots: Int
+    private let maxCacheBytes: Int
 
-    public init(modelId: String, maxCacheSlots: Int = 6) {
+    public init(
+        modelId: String,
+        maxCacheSlots: Int = 4,
+        maxCacheBytes: Int = 512 * 1024 * 1024
+    ) {
         self.modelId = modelId
         self.maxCacheSlots = max(1, maxCacheSlots)
-        self.prefixCacheBox = PrefixCacheBox(maxSlots: self.maxCacheSlots)
+        self.maxCacheBytes = max(1, maxCacheBytes)
+        self.prefixCacheBox = PrefixCacheBox(
+            maxSlots: self.maxCacheSlots,
+            maxTotalBytes: self.maxCacheBytes
+        )
+    }
+
+    private static func estimateCacheBytes(
+        cache: [KVCache],
+        continuation: MTPDrafterContinuation?
+    ) -> Int {
+        var arrays: [MLXArray] = []
+        for entry in cache {
+            if let base = entry as? BaseKVCache {
+                arrays.append(contentsOf: base.innerState())
+            } else {
+                arrays.append(contentsOf: entry.state)
+            }
+        }
+        if let continuation {
+            for entry in continuation.state.cache {
+                if let base = entry as? BaseKVCache {
+                    arrays.append(contentsOf: base.innerState())
+                } else {
+                    arrays.append(contentsOf: entry.state)
+                }
+            }
+            arrays.append(continuation.targetBoundaryHidden)
+            if let seedHidden = continuation.state.seedHidden {
+                arrays.append(seedHidden)
+            }
+            if let seedToken = continuation.state.seedToken {
+                arrays.append(seedToken)
+            }
+        }
+        guard !arrays.isEmpty else { return 0 }
+        return Memory.bufferSize(arrays)
     }
 
     private static func internalCacheKey(_ cacheKey: String, enableThinking: Bool) -> String {
@@ -150,129 +212,36 @@ public actor MLXLLMEngine: LLMEngine {
     ) throws -> MTPDrafterContinuation? {
         guard !tokens.isEmpty else { return baseContinuation?.copy() }
 
-        guard let resumable = drafter as? any ResumableMTPDrafterModel else {
-            let prefixInput = LMInput(tokens: MLXArray(tokens))
-            let prep = try model.prepare(
-                prefixInput,
+        if let chunked = drafter as? any ChunkedResumableMTPDrafterModel {
+            return try prefillResumableMTPPrefix(
+                target: model,
+                drafter: chunked,
+                tokens: MLXArray(tokens),
                 cache: cache,
-                state: nil,
-                prefill: params.prefill
+                baseContinuation: baseContinuation,
+                parameters: params
             )
-            if case .tokens(let remaining) = prep {
-                _ = withPreparedCache(cache, lengths: remaining.sequenceLengths) {
-                    model.nextTokenLogits(
-                        remaining[text: .newAxis],
-                        cache: cache,
-                        state: nil
-                    )
-                }
-            }
-            eval(cache)
-            Stream.defaultStream.synchronize()
-            return nil
         }
-
-        var mtpPrefill = params.prefill
-        mtpPrefill.stepSize = Int.max
-        mtpPrefill.chunking = .unchunked
-
-        var prefillState = LMOutput.State()
-        prefillState[mtpEmitFlagKey] = true
-        prefillState[mtpTargetLayerIdsKey] = resumable.targetLayerIds
 
         let prefixInput = LMInput(tokens: MLXArray(tokens))
         let prep = try model.prepare(
             prefixInput,
             cache: cache,
-            state: prefillState,
-            prefill: mtpPrefill
+            state: nil,
+            prefill: params.prefill
         )
-        let emittedState: LMOutput.State?
-        switch prep {
-        case .tokens(let remaining):
-            let out = withPreparedCache(cache, lengths: remaining.sequenceLengths) {
+        if case .tokens(let remaining) = prep {
+            _ = withPreparedCache(cache, lengths: remaining.sequenceLengths) {
                 model.nextTokenLogits(
                     remaining[text: .newAxis],
                     cache: cache,
-                    state: prefillState
+                    state: nil
                 )
             }
-            emittedState = out.state
-        case .logits(let out):
-            emittedState = out.state
         }
-
-        guard let hidden = emittedState?[mtpLastHiddenStatesKey],
-              hidden.dim(1) >= tokens.count
-        else {
-            eval(cache)
-            Stream.defaultStream.synchronize()
-            return nil
-        }
-
-        let targetHidden = hidden[0..., ..<tokens.count, 0...]
-        let boundaryHidden = targetHidden[0..., (tokens.count - 1) ..< tokens.count, 0...]
-        let positionDeltas = emittedState?[mtpPositionDeltasKey]
-        let dummyBonus = MLXArray([0])
-        let sampler = params.sampler()
-
-        var drafterState: MTPDrafterState
-        let targetProcessedTotal: Int
-        if let baseContinuation {
-            drafterState = baseContinuation.copy().state
-            targetProcessedTotal = baseContinuation.targetProcessedTokenCount + tokens.count
-            let resumed = resumable.resumeDrafterState(
-                target: model,
-                suffixTokens: MLXArray(tokens),
-                suffixTargetHidden: targetHidden,
-                targetBoundaryHidden: baseContinuation.targetBoundaryHidden,
-                firstBonus: dummyBonus,
-                positionDeltas: positionDeltas,
-                state: &drafterState,
-                sampler: sampler
-            )
-            guard resumed else {
-                eval(cache)
-                Stream.defaultStream.synchronize()
-                return nil
-            }
-        } else {
-            drafterState = resumable.makeState(parameters: params)
-            targetProcessedTotal = tokens.count
-            resumable.prepareDrafterState(
-                target: model,
-                promptTokens: MLXArray(tokens),
-                targetHidden: targetHidden,
-                firstBonus: dummyBonus,
-                positionDeltas: positionDeltas,
-                state: &drafterState,
-                sampler: sampler
-            )
-        }
-
-        let finalized = resumable.finalizeDrafterState(
-            target: model,
-            targetBoundaryHidden: boundaryHidden,
-            targetProcessedTokenCount: targetProcessedTotal,
-            discardedTargetTokens: 0,
-            positionDeltas: positionDeltas,
-            state: &drafterState
-        )
-        guard finalized else {
-            eval(cache)
-            Stream.defaultStream.synchronize()
-            return nil
-        }
-
         eval(cache)
-        eval(drafterState.cache)
-        eval(boundaryHidden)
         Stream.defaultStream.synchronize()
-        return MTPDrafterContinuation(
-            state: drafterState,
-            targetBoundaryHidden: boundaryHidden,
-            targetProcessedTokenCount: targetProcessedTotal
-        )
+        return nil
     }
 
     public func load(from directory: URL) async throws -> Double {
@@ -433,15 +402,28 @@ public actor MLXLLMEngine: LLMEngine {
                         drafter: activeDrafterBox?.model
                     )
 
-                    box.put(
+                    let estimatedBytes = Self.estimateCacheBytes(
+                        cache: prefixCache,
+                        continuation: prefixContinuation
+                    )
+                    let stored = box.put(
                         PrefixCacheEntry(
                             key: scopedKey,
                             enableThinking: request.enableThinking,
                             prefixTokens: prefixTokens,
                             cache: prefixCache,
-                            mtpContinuation: prefixContinuation
+                            mtpContinuation: prefixContinuation,
+                            estimatedBytes: estimatedBytes
                         )
                     )
+                    if !stored {
+                        FileHandle.standardError.write(
+                            Data(
+                                "[EngineLLM] prefix cache entry '\(scopedKey)' (\(estimatedBytes) bytes) exceeds budget (\(self.maxCacheBytes) bytes); skipped storing\n"
+                                    .utf8
+                            )
+                        )
+                    }
 
                     workingCache = prefixCache.map { $0.copy() }
                     workingContinuation = prefixContinuation?.copy()
@@ -657,20 +639,34 @@ public actor MLXLLMEngine: LLMEngine {
                 drafter: activeDrafterBox?.model,
                 baseContinuation: baseEntry?.mtpContinuation
             )
-            box.put(
+            let estimatedBytes = Self.estimateCacheBytes(
+                cache: workingCache,
+                continuation: newContinuation
+            )
+            let stored = box.put(
                 PrefixCacheEntry(
                     key: scopedKey,
                     enableThinking: enableThinking,
                     prefixTokens: prefixTokens,
                     cache: workingCache,
-                    mtpContinuation: newContinuation
+                    mtpContinuation: newContinuation,
+                    estimatedBytes: estimatedBytes
                 )
             )
+            if !stored {
+                FileHandle.standardError.write(
+                    Data(
+                        "[EngineLLM] prefix cache entry '\(scopedKey)' (\(estimatedBytes) bytes) exceeds budget (\(self.maxCacheBytes) bytes); skipped storing\n"
+                            .utf8
+                    )
+                )
+            }
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000.0
             return LLMPrefillResult(
                 prefixTokens: prefixTokens.count,
                 kvCacheHit: reusedBase,
-                prefillMs: elapsedMs
+                prefillMs: elapsedMs,
+                cacheStored: stored
             )
         }
     }

@@ -133,6 +133,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
     /// produces tokens, but they're conditioned on the wrong slot → less
     /// coherent drafts → lower acceptance, especially at higher blockSize.
     private var lastRoundAccepted: Int? = nil
+    private var lastCacheClearTokenCount = 0
 
     public var promptPrefillTime: TimeInterval = 0.0
     private var telemetry = SpeculativeDecodingTelemetry()
@@ -288,11 +289,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         let prefillStart = Date.timeIntervalSinceReferenceDate
         var mtpPrefill = parameters.prefill
-        if drafter.requiresPromptPrefill || continuationToResume != nil {
-            // The target must expose one hidden row per prompt token so a
-            // private MTP cache can be filled or resumed over the suffix.
-            // Until model-specific chunk aggregation is available, use the
-            // reference single-forward computation for this architecture.
+        let initialCachePosition = self.mainCacheStorage.processedTokenCount
+        if !Self.canStreamChunkedPrefill(
+            drafter: drafter,
+            input: input,
+            cachePositionBeforePrefill: initialCachePosition,
+            continuationToResume: continuationToResume)
+            && (drafter.requiresPromptPrefill || continuationToResume != nil)
+        {
+            // Non-resumable stateful drafters still require one hidden row per prompt token
+            // in a single prefill pass until chunk aggregation is added for them.
             mtpPrefill.stepSize = Int.max
             mtpPrefill.chunking = .unchunked
         }
@@ -328,6 +334,24 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         return Swift.max(2, narrowest + 1)
     }
 
+    private static func canStreamChunkedPrefill(
+        drafter: any MTPDrafterModel,
+        input: LMInput,
+        cachePositionBeforePrefill: Int,
+        continuationToResume: MTPDrafterContinuation?
+    ) -> Bool {
+        guard drafter is any ChunkedResumableMTPDrafterModel,
+            input.text.mask == nil,
+            input.image == nil,
+            input.video == nil,
+            input.audio == nil,
+            input.text.cacheSequenceLength > 0
+        else { return false }
+        return continuationToResume.map {
+            $0.targetProcessedTokenCount == cachePositionBeforePrefill
+        } ?? (cachePositionBeforePrefill == 0)
+    }
+
     /// Prefill the main model with the prompt. The drafter's own state starts
     /// empty; its first-round conditioning inputs come from the prefill's
     /// `LMOutput.state`.
@@ -336,6 +360,25 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         prefill.prefix?(mainCacheStorage.processedTokenCount)
         let inputLength = input.text.cacheSequenceLength
         let cachePositionBeforePrefill = mainCacheStorage.processedTokenCount
+
+        if Self.canStreamChunkedPrefill(
+            drafter: drafter,
+            input: input,
+            cachePositionBeforePrefill: cachePositionBeforePrefill,
+            continuationToResume: continuationToResume),
+            let chunkedDrafter = drafter as? any ChunkedResumableMTPDrafterModel
+        {
+            try prepareStreamingResumableMTP(
+                input: input,
+                chunkedDrafter: chunkedDrafter,
+                prefill: prefill)
+            try kvCachePlan.applyAndValidate(to: mainCacheStorage)
+            if inputLength > prefill.resolvedStepSize() {
+                MLX.Memory.clearCache()
+            }
+            return
+        }
+
         let needsFullPromptHidden = drafter.requiresPromptPrefill || continuationToResume != nil
 
         let persistentState = persistentTargetState(from: mainState)
@@ -360,7 +403,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             y = tokens
             // Final prompt position not yet evaluated -- run one forward to
             // produce the bonus token AND prime drafter state.
-            let result = mainModel(y[text: .newAxis], cache: mainCache, state: prefillState)
+            let result = mainModel.nextTokenLogits(
+                y[text: .newAxis], cache: mainCache, state: prefillState)
             mainCacheStorage.commitProcessedTokens(y.cacheSequenceLength)
             var logits = result.logits[0..., -1, 0...]
             logits = processor?.process(logits: logits) ?? logits
@@ -460,63 +504,66 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         let promptLength = input.text.tokens.dim(-1)
         if let targetHidden = mainState?[mtpLastHiddenStatesKey], targetHidden.dim(1) > 0 {
-            targetBoundaryHidden = targetHidden[0..., (-1)..., 0...]
+            targetBoundaryHidden = contiguous(targetHidden[0..., (-1)..., 0...])
         }
 
         if let continuation = continuationToResume {
             defer { continuationToResume = nil }
-            guard continuation.targetProcessedTokenCount == cachePositionBeforePrefill,
-                let resumableDrafter = drafter as? any ResumableMTPDrafterModel,
-                var currentDrafterState = drafterState,
-                let suffixTargetHidden = mainState?[mtpLastHiddenStatesKey],
-                suffixTargetHidden.dim(1) >= promptLength
-            else {
+            if continuation.targetProcessedTokenCount != cachePositionBeforePrefill
+                || !(drafter is any ResumableMTPDrafterModel)
+                || drafterState == nil
+                || mainState?[mtpLastHiddenStatesKey].map({ $0.dim(1) >= promptLength }) != true
+            {
                 switchToPassthrough(
                     reason:
                         "MTP continuation is missing target suffix state or is not aligned; continuing without speculation"
                 )
-                return
-            }
-
-            let resumed = resumableDrafter.resumeDrafterState(
-                target: mainModel,
-                suffixTokens: input.text.tokens,
-                suffixTargetHidden: suffixTargetHidden[0..., ..<promptLength, 0...],
-                targetBoundaryHidden: continuation.targetBoundaryHidden,
-                firstBonus: y.tokens,
-                positionDeltas: mainState?[mtpPositionDeltasKey],
-                state: &currentDrafterState,
-                sampler: sampler)
-            guard resumed else {
-                switchToPassthrough(
-                    reason:
-                        "MTP drafter refused the warm continuation; continuing without speculation"
-                )
-                return
-            }
-            drafterState = currentDrafterState
-        } else if drafter.requiresPromptPrefill {
-            guard cachePositionBeforePrefill == 0,
-                let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
+            } else if let resumableDrafter = drafter as? any ResumableMTPDrafterModel,
                 var currentDrafterState = drafterState,
-                let targetHidden = mainState?[mtpLastHiddenStatesKey],
-                targetHidden.dim(1) >= promptLength
-            else {
+                let suffixTargetHidden = mainState?[mtpLastHiddenStatesKey]
+            {
+                let resumed = resumableDrafter.resumeDrafterState(
+                    target: mainModel,
+                    suffixTokens: input.text.tokens,
+                    suffixTargetHidden: suffixTargetHidden[0..., ..<promptLength, 0...],
+                    targetBoundaryHidden: continuation.targetBoundaryHidden,
+                    firstBonus: y.tokens,
+                    positionDeltas: mainState?[mtpPositionDeltasKey],
+                    state: &currentDrafterState,
+                    sampler: sampler)
+                if resumed {
+                    drafterState = currentDrafterState
+                } else {
+                    switchToPassthrough(
+                        reason:
+                            "MTP drafter refused the warm continuation; continuing without speculation"
+                    )
+                }
+            }
+        } else if drafter.requiresPromptPrefill {
+            if cachePositionBeforePrefill != 0
+                || !(drafter is any StatefulMTPDrafterModel)
+                || drafterState == nil
+                || mainState?[mtpLastHiddenStatesKey].map({ $0.dim(1) >= promptLength }) != true
+            {
                 switchToPassthrough(
                     reason:
                         "stateful MTP drafter cannot initialize from a warm target suffix; continuing without speculation"
                 )
-                return
+            } else if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
+                var currentDrafterState = drafterState,
+                let targetHidden = mainState?[mtpLastHiddenStatesKey]
+            {
+                statefulDrafter.prepareDrafterState(
+                    target: mainModel,
+                    promptTokens: input.text.tokens,
+                    targetHidden: targetHidden,
+                    firstBonus: y.tokens,
+                    positionDeltas: mainState?[mtpPositionDeltasKey],
+                    state: &currentDrafterState,
+                    sampler: sampler)
+                drafterState = currentDrafterState
             }
-            statefulDrafter.prepareDrafterState(
-                target: mainModel,
-                promptTokens: input.text.tokens,
-                targetHidden: targetHidden,
-                firstBonus: y.tokens,
-                positionDeltas: mainState?[mtpPositionDeltasKey],
-                state: &currentDrafterState,
-                sampler: sampler)
-            drafterState = currentDrafterState
         } else if cachePositionBeforePrefill > 0,
             drafter is any StatefulMTPDrafterModel
         {
@@ -527,6 +574,142 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         }
 
         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
+        if inputLength > prefill.resolvedStepSize() {
+            MLX.Memory.clearCache()
+        }
+    }
+
+    private mutating func prepareStreamingResumableMTP(
+        input: LMInput,
+        chunkedDrafter: any ChunkedResumableMTPDrafterModel,
+        prefill: PrefillParameters
+    ) throws {
+        let batchTokens = normalizedMTPTokenBatch(input.text.tokens)
+        let total = batchTokens.dim(-1)
+        let ranges = prefillChunkRanges(total: total, prefill: prefill)
+
+        var currentDrafterState = drafterState ?? chunkedDrafter.makeState(parameters: nil)
+        var boundaryHidden = continuationToResume?.targetBoundaryHidden
+        continuationToResume = nil
+
+        if let boundaryHidden,
+            currentDrafterState.proposalAppended != 0
+                || !currentDrafterState.cache.allSatisfy({
+                    $0.offset == currentDrafterState.nextPosition
+                })
+                || boundaryHidden.dim(1) != 1
+        {
+            switchToPassthrough(
+                reason:
+                    "MTP continuation is missing target suffix state or is not aligned; continuing without speculation"
+            )
+        }
+
+        let prefixRanges = Array(ranges.dropLast())
+        var drafterActive = !passthrough
+        if !prefixRanges.isEmpty {
+            var localTargetState = mainState
+            let streamResult = try streamChunkedMTPChunks(
+                target: mainModel,
+                drafter: chunkedDrafter,
+                batchTokens: batchTokens,
+                ranges: prefixRanges,
+                cache: mainCache,
+                drafterState: &currentDrafterState,
+                incomingBoundaryHidden: boundaryHidden,
+                drafterInitiallyActive: drafterActive,
+                targetState: &localTargetState,
+                persistentStateFilter: persistentTargetState(from:),
+                commitProcessedTokens: { mainCacheStorage.commitProcessedTokens($0) },
+                onProgress: { prefill.progress?($0, total) },
+                clearCachePerChunk: true)
+            mainState = localTargetState
+            boundaryHidden = streamResult.boundaryHidden
+            if drafterActive && !streamResult.drafterActive {
+                drafterActive = false
+                switchToPassthrough(
+                    reason:
+                        "MTP drafter refused chunked prefill; continuing without speculation"
+                )
+            }
+        }
+
+        let lastRange = ranges.last!
+        let finalTokens = batchTokens[0..., lastRange]
+        let currentPersistent = persistentTargetState(from: mainState)
+        var finalState = currentPersistent ?? LMOutput.State()
+        if drafterActive {
+            finalState[mtpEmitFlagKey] = true
+            finalState[mtpTargetLayerIdsKey] = chunkedDrafter.targetLayerIds
+        }
+        let result = mainModel.nextTokenLogits(
+            LMInput.Text(tokens: finalTokens),
+            cache: mainCache,
+            state: drafterActive ? finalState : currentPersistent)
+        mainCacheStorage.commitProcessedTokens(lastRange.count)
+
+        var logits = result.logits[0..., -1, 0...]
+        logits = processor?.process(logits: logits) ?? logits
+        let token = sampler.sample(logits: logits)
+        processor?.didSample(token: token)
+        y = .init(tokens: token)
+        mainState = result.state
+        pendingTokens.append(token.item(Int.self))
+        recordLogProbabilities(of: [token], sampledFrom: [logits])
+        prefill.progress?(total, total)
+
+        guard drafterActive else {
+            eval(mainCache)
+            eval(token)
+            return
+        }
+
+        if !reconcileSharedKVState(
+            &mainState, discarding: 0,
+            lengths: mainCacheStorage.emittedLength(forLeaf:))
+        {
+            switchToPassthrough(reason: Self.missingSharedKVSourcesReason)
+            mainState = nil
+            eval(mainCache)
+            eval(token)
+            return
+        }
+
+        guard let finalHidden = mainState?[mtpLastHiddenStatesKey],
+            finalHidden.dim(1) >= lastRange.count,
+            let nextBoundary = chunkedDrafter.advanceDrafterChunk(
+                target: mainModel,
+                chunkTokens: finalTokens,
+                chunkTargetHidden: finalHidden,
+                incomingBoundaryHidden: boundaryHidden,
+                positionDeltas: mainState?[mtpPositionDeltasKey],
+                state: &currentDrafterState),
+            chunkedDrafter.primeDrafterBonus(
+                target: mainModel,
+                bonusToken: y.tokens,
+                boundaryHidden: nextBoundary,
+                positionDeltas: mainState?[mtpPositionDeltasKey],
+                state: &currentDrafterState,
+                sampler: sampler)
+        else {
+            switchToPassthrough(
+                reason:
+                    "MTP drafter could not complete chunked prefill; continuing without speculation"
+            )
+            eval(mainCache)
+            eval(token)
+            return
+        }
+
+        mainState?[mtpLastHiddenStatesKey] = nextBoundary
+        targetBoundaryHidden = nextBoundary
+        drafterState = currentDrafterState
+        eval(mainCache)
+        eval(currentDrafterState.cache)
+        eval(nextBoundary)
+        eval(token)
+        if let seedToken = currentDrafterState.seedToken { eval(seedToken) }
+        if let seedHidden = currentDrafterState.seedHidden { eval(seedHidden) }
     }
 
     /// Single round: draft `blockSize - 1` tokens, verify with main, accept
@@ -736,8 +919,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
             lastVerifyHidden = verifyHidden
             lastVerifyStart = verifyStart
             lastVerifyAccepted = accepted
-            targetBoundaryHidden =
+            targetBoundaryHidden = contiguous(
                 verifyHidden[0..., (verifyStart + accepted) ..< (verifyStart + accepted + 1), 0...]
+            )
         }
         telemetry.recordRound(
             drafted: numDraft,
@@ -914,24 +1098,26 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         return step.token
     }
 
+    private mutating func emitTokenWithCacheGovernance(_ emitted: Int?) -> Int? {
+        guard let emitted else { return nil }
+        if tokenCount - lastCacheClearTokenCount >= 256 {
+            MLX.Memory.clearCache()
+            lastCacheClearTokenCount = tokenCount
+        }
+        return emitted
+    }
+
     public mutating func next() -> Int? {
         if let maxTokens, tokenCount >= maxTokens {
             return nil
         }
 
-        // Drain the pending buffer first — before the passthrough branch. A
-        // stand-down at the end of `init` leaves the prepare-time bonus
-        // sitting here, already committed to the cache (`y` is the token
-        // after it). Short-circuiting to `passthroughStep()` would drop it and
-        // start the stream one position ahead of an equivalent autoregressive
-        // run. Rounds that flip passthrough mid-stream always clear the buffer
-        // first, so this reordering is a no-op for them.
         if pendingIndex < pendingTokens.count {
-            return dequeuePendingToken()
+            return emitTokenWithCacheGovernance(dequeuePendingToken())
         }
 
         if passthrough {
-            return emitPassthroughStep()
+            return emitTokenWithCacheGovernance(emitPassthroughStep())
         }
 
         // Run a new speculation round (may transition to passthrough).
@@ -943,10 +1129,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
 
         if pendingTokens.isEmpty {
             // speculateRound chose passthrough -- fall through.
-            return passthrough ? emitPassthroughStep() : nil
+            return passthrough ? emitTokenWithCacheGovernance(emitPassthroughStep()) : nil
         }
 
-        return dequeuePendingToken()
+        return emitTokenWithCacheGovernance(dequeuePendingToken())
     }
 
 }
@@ -988,13 +1174,13 @@ extension MTPSpeculativeTokenIterator: GenerationFinalizingTokenIterator {
         discardedTargetTokens = rewound
         if rewound == lookahead, let lastVerifyHidden {
             let retainedAccepted = lastVerifyAccepted - lookahead
-            targetBoundaryHidden =
+            targetBoundaryHidden = contiguous(
                 lastVerifyHidden[
                     0...,
                     (lastVerifyStart + retainedAccepted)
                         ..< (lastVerifyStart + retainedAccepted + 1),
                     0...
-                ]
+                ])
         } else if rewound != lookahead {
             // The target cache itself remains authoritative, but there is no
             // exact hidden-state witness from which a drafter may resume.

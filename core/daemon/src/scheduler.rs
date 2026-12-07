@@ -1,5 +1,7 @@
 use crate::weight_store::ResolvedModel;
-use crate::worker_pool::{RequestContext, ReserveOutcome, WarmLookup, WorkerLease, WorkerPool};
+use crate::worker_pool::{
+    primary_pool_mb, RequestContext, ReserveOutcome, WarmLookup, WorkerLease, WorkerPool,
+};
 use acpm_pal::SystemTelemetry;
 use acpm_protocol::{
     ApiError, ComputeSlot, ErrorCode, FailureStage, MemoryPressure, Priority, ResourceBudget,
@@ -251,6 +253,16 @@ impl ExecutionLease {
     pub fn model_load_ms(&self) -> f64 {
         self.worker.model_load_ms
     }
+}
+
+pub fn compute_worker_memory_limit_mb(effective_footprint_mb: u64, pool_budget_mb: u64) -> u64 {
+    if pool_budget_mb == 0 {
+        return effective_footprint_mb.max(1024);
+    }
+    let headroom_mb = (effective_footprint_mb / 2).max(2048);
+    effective_footprint_mb
+        .saturating_add(headroom_mb)
+        .min(pool_budget_mb)
 }
 
 pub struct ExecutionScheduler {
@@ -661,11 +673,23 @@ impl ExecutionScheduler {
                 }
                 ReserveOutcome::Admitted(reservation) => {
                     let spawn_start = Instant::now();
+                    let worker_mem_limit_mb = compute_worker_memory_limit_mb(
+                        primary_pool_mb(
+                            pool.host_profile(),
+                            &resolved.variant.compute_slot,
+                            &resolved.effective_footprint(),
+                        ),
+                        primary_pool_mb(
+                            pool.host_profile(),
+                            &resolved.variant.compute_slot,
+                            &budget_limits,
+                        ),
+                    );
                     let worker = pool
                         .spawn_reserved(
                             reservation,
                             resolved,
-                            budget_limits.total_mb(),
+                            worker_mem_limit_mb,
                             ctx,
                             operation,
                             started,
@@ -1252,5 +1276,71 @@ srv.close()
 
         pool.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn computes_per_worker_memory_limit_with_headroom_and_budget_cap() {
+        // 36 GB host (21,933 MB budget): 4B+MTP (5,505 MB) -> 5505 + 2752 = 8257 MB
+        assert_eq!(compute_worker_memory_limit_mb(5505, 21_933), 8257);
+        // 36 GB host: ASR 1.7B (2,673 MB) -> 2673 + 2048 (min headroom) = 4721 MB
+        assert_eq!(compute_worker_memory_limit_mb(2673, 21_933), 4721);
+        // 36 GB host: 9B (9,500 MB) -> 9500 + 4750 = 14,250 MB
+        assert_eq!(compute_worker_memory_limit_mb(9500, 21_933), 14_250);
+        // 16 GB host (7,800 MB budget): capped at daemon budget
+        assert_eq!(compute_worker_memory_limit_mb(5505, 7800), 7800);
+        // Small explicit pool budget: respect ceiling instead of overriding with 1024.
+        assert_eq!(compute_worker_memory_limit_mb(200, 512), 512);
+    }
+
+    #[test]
+    fn primary_pool_mb_normalizes_any_platform_and_separates_windows_pools() {
+        let mac_profile = acpm_pal::HostProfile {
+            platform: "darwin-arm64".to_string(),
+            is_unified_memory: true,
+            total_system_ram_mb: 36_864,
+            metal_recommended_max_ws_mb: Some(27_648),
+            gpu_vram_total_mb: BTreeMap::new(),
+            cpu_cores: 12,
+        };
+        // Platform "any" ONNX footprint declaring both unified_mb and system_ram_mb must NOT double-count.
+        let any_cpu_fp = ResourceVector {
+            unified_mb: 420,
+            system_ram_mb: 420,
+            gpu_vram_mb: BTreeMap::new(),
+            allocator: None,
+        };
+        assert_eq!(
+            primary_pool_mb(&mac_profile, &ComputeSlot::Cpu, &any_cpu_fp),
+            420
+        );
+
+        // Windows discrete GPU host: 32 GB RAM + 8 GB VRAM. GPU workers cap against VRAM, not RAM+VRAM.
+        let mut win_vram = BTreeMap::new();
+        win_vram.insert(0, 8192);
+        let win_profile = acpm_pal::HostProfile {
+            platform: "windows-x64".to_string(),
+            is_unified_memory: false,
+            total_system_ram_mb: 32_768,
+            metal_recommended_max_ws_mb: None,
+            gpu_vram_total_mb: win_vram,
+            cpu_cores: 16,
+        };
+        let win_budget = ResourceVector::system_and_gpu(11_468, 0, 6_553);
+        let win_gpu_fp = ResourceVector::system_and_gpu(900, 0, 6_200);
+        assert_eq!(
+            primary_pool_mb(&win_profile, &ComputeSlot::Gpu { device_id: 0 }, &win_budget),
+            6_553
+        );
+        assert_eq!(
+            compute_worker_memory_limit_mb(
+                primary_pool_mb(&win_profile, &ComputeSlot::Gpu { device_id: 0 }, &win_gpu_fp),
+                primary_pool_mb(&win_profile, &ComputeSlot::Gpu { device_id: 0 }, &win_budget),
+            ),
+            6_553
+        );
+        assert_eq!(
+            primary_pool_mb(&win_profile, &ComputeSlot::Cpu, &any_cpu_fp),
+            420
+        );
     }
 }

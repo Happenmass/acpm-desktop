@@ -9,6 +9,7 @@ public enum ServerEndpoint: Sendable, Equatable {
 public protocol WorkerServerDelegate: Sendable {
     func serverState() async -> String
     func loadedModelsInfo() async -> [[String: Any]]
+    func currentMemoryMetrics() async -> [String: Any]
     func generateChat(_ request: HTTPChatRequest) async throws -> HTTPChatResponse
     func generateChatStream(
         _ request: HTTPChatRequest,
@@ -27,6 +28,10 @@ public protocol WorkerServerDelegate: Sendable {
 }
 
 public extension WorkerServerDelegate {
+    func currentMemoryMetrics() async -> [String: Any] {
+        ["unified_mb": ProcessMemory.currentUnifiedMB()]
+    }
+
     func generateChatStream(
         _ request: HTTPChatRequest,
         onEvent: @Sendable (LLMStreamEvent) -> Bool
@@ -104,12 +109,20 @@ public struct HTTPChatPrefillResponse: Sendable {
     public let prefixTokens: Int
     public let kvCacheHit: Bool
     public let prefillMs: Double
+    public let cacheStored: Bool
 
-    public init(model: String, prefixTokens: Int, kvCacheHit: Bool, prefillMs: Double) {
+    public init(
+        model: String,
+        prefixTokens: Int,
+        kvCacheHit: Bool,
+        prefillMs: Double,
+        cacheStored: Bool = true
+    ) {
         self.model = model
         self.prefixTokens = prefixTokens
         self.kvCacheHit = kvCacheHit
         self.prefillMs = prefillMs
+        self.cacheStored = cacheStored
     }
 }
 
@@ -529,12 +542,13 @@ public final class WorkerHTTPServer: @unchecked Sendable {
             case ("GET", "/healthz"), ("GET", "/health"):
                 let state = await delegate.serverState()
                 let models = await delegate.loadedModelsInfo()
+                let memMetrics = await delegate.currentMemoryMetrics()
                 var payload: [String: Any] = [
                     "status": "ok",
                     "state": state,
                     "capabilities": config.capabilities,
                     "models": models,
-                    "memory": ["unified_mb": ProcessMemory.currentUnifiedMB()],
+                    "memory": memMetrics,
                 ]
                 if let mdnsHost = config.mdnsHost, let port = boundTCPPort {
                     payload["mdns_hostname"] = mdnsHost
@@ -928,6 +942,7 @@ public final class WorkerHTTPServer: @unchecked Sendable {
                 "prefix_tokens": res.prefixTokens,
                 "kv_cache_hit": res.kvCacheHit,
                 "prefill_ms": res.prefillMs,
+                "cached": res.cacheStored,
             ],
             requestID: requestID
         )

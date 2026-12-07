@@ -18,15 +18,103 @@ public enum WorkerState: String, Codable, Sendable {
     case failed = "FAILED"
 }
 
+public struct AllocatorMemorySnapshot: Codable, Sendable, Equatable {
+    public let activeMB: UInt64
+    public let cacheMB: UInt64
+    public let peakMB: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case activeMB = "active_mb"
+        case cacheMB = "cache_mb"
+        case peakMB = "peak_mb"
+    }
+
+    public init(activeMB: UInt64, cacheMB: UInt64, peakMB: UInt64) {
+        self.activeMB = activeMB
+        self.cacheMB = cacheMB
+        self.peakMB = peakMB
+    }
+}
+
 public struct WorkerMemorySnapshot: Codable, Sendable, Equatable {
     public let unifiedMB: UInt64
+    public let allocator: AllocatorMemorySnapshot?
 
     enum CodingKeys: String, CodingKey {
         case unifiedMB = "unified_mb"
+        case allocator
     }
 
-    public init(unifiedMB: UInt64) {
+    public init(
+        unifiedMB: UInt64,
+        allocator: AllocatorMemorySnapshot? = nil
+    ) {
         self.unifiedMB = unifiedMB
+        self.allocator = allocator
+    }
+}
+
+public struct WorkerMemoryBudgetPolicy: Sendable, Equatable {
+    public let memoryLimitMB: UInt64?
+    public let cacheLimitMB: UInt64
+    public let softIdleCacheMB: UInt64
+    public let kvCacheBudgetMB: UInt64
+
+    private static func mbToBytes(_ mb: UInt64) -> Int {
+        let (bytes, overflow) = mb.multipliedReportingOverflow(by: 1024 * 1024)
+        return overflow ? Int.max : Int(clamping: bytes)
+    }
+
+    public var memoryLimitBytes: Int? { memoryLimitMB.map(Self.mbToBytes) }
+    public var cacheLimitBytes: Int { Self.mbToBytes(cacheLimitMB) }
+    public var softIdleCacheBytes: Int { Self.mbToBytes(softIdleCacheMB) }
+    public var kvCacheBudgetBytes: Int { Self.mbToBytes(kvCacheBudgetMB) }
+
+    public init(
+        memoryLimitMB: UInt64?,
+        cacheLimitMB: UInt64,
+        softIdleCacheMB: UInt64,
+        kvCacheBudgetMB: UInt64 = 512
+    ) {
+        self.memoryLimitMB = memoryLimitMB.map { max(1024, $0) }
+        self.cacheLimitMB = cacheLimitMB
+        self.softIdleCacheMB = min(softIdleCacheMB, cacheLimitMB)
+        self.kvCacheBudgetMB = max(64, kvCacheBudgetMB)
+    }
+
+    public static func resolve(
+        memoryLimitMB: UInt64?,
+        explicitCacheLimitMB: UInt64? = nil,
+        explicitKVCacheBudgetMB: UInt64? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> WorkerMemoryBudgetPolicy {
+        let effectiveMemoryMB = memoryLimitMB.map { max(1024, $0) }
+        let refMB = effectiveMemoryMB ?? 8192
+
+        let envCacheMB = environment["ACPM_MLX_CACHE_LIMIT_MB"]
+            .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let defaultCacheMB = min(1024, max(64, refMB / 16))
+        let hasExplicitCache = explicitCacheLimitMB != nil || envCacheMB != nil
+        let resolvedCacheMB = explicitCacheLimitMB ?? envCacheMB ?? defaultCacheMB
+
+        let envSoftIdleMB = environment["ACPM_MLX_SOFT_IDLE_CACHE_MB"]
+            .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let defaultSoftIdleMB = hasExplicitCache
+            ? min(resolvedCacheMB, max(64, resolvedCacheMB / 4))
+            : min(64, resolvedCacheMB)
+        let resolvedSoftIdleMB = min(resolvedCacheMB, envSoftIdleMB ?? defaultSoftIdleMB)
+
+        let envKVCacheMB = environment["ACPM_MLX_KV_CACHE_BUDGET_MB"]
+            .flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        let defaultKVCacheMB = min(4096, max(256, refMB / 8))
+        let resolvedKVCacheMB = max(64, explicitKVCacheBudgetMB ?? envKVCacheMB ?? defaultKVCacheMB)
+
+        return WorkerMemoryBudgetPolicy(
+            memoryLimitMB: effectiveMemoryMB,
+            cacheLimitMB: resolvedCacheMB,
+            softIdleCacheMB: resolvedSoftIdleMB,
+            kvCacheBudgetMB: resolvedKVCacheMB
+        )
     }
 }
 
@@ -110,8 +198,21 @@ public enum WorkerCommandKind: String, Codable, Sendable {
     case trimCache = "trim_cache"
 }
 
+public enum TrimCacheLevel: String, Codable, Sendable, Equatable {
+    case allocator
+    case all
+}
+
 public struct WorkerCommand: Codable, Sendable, Equatable {
     public let cmd: WorkerCommandKind
+    public let level: TrimCacheLevel?
+
+    public var effectiveLevel: TrimCacheLevel { level ?? .all }
+
+    public init(cmd: WorkerCommandKind, level: TrimCacheLevel? = nil) {
+        self.cmd = cmd
+        self.level = level
+    }
 }
 
 public struct WorkerCLIOptions: Sendable, Equatable {
@@ -126,7 +227,10 @@ public struct WorkerCLIOptions: Sendable, Equatable {
     public let listenAddress: String?
     public let mdnsHost: String?
     public let mdnsServiceName: String
-    public let memoryLimitMB: UInt64
+    public let memoryLimitMB: UInt64?
+    public let mlxCacheLimitMB: UInt64?
+    public let kvCacheBudgetMB: UInt64?
+    public let kvCacheSlots: Int
     public let threads: Int
     public let probe: Bool
     public let showHelp: Bool
@@ -154,7 +258,10 @@ public struct WorkerCLIOptions: Sendable, Equatable {
         var listenAddress: String?
         var mdnsHost: String?
         var mdnsServiceName = "acpm-desktop"
-        var memoryLimitMB: UInt64 = 4096
+        var memoryLimitMB: UInt64? = nil
+        var mlxCacheLimitMB: UInt64? = nil
+        var kvCacheBudgetMB: UInt64? = nil
+        var kvCacheSlots = 4
         var threads = 4
         var probe = false
         var showHelp = false
@@ -231,6 +338,24 @@ public struct WorkerCLIOptions: Sendable, Equatable {
                     throw WorkerConfigError.invalidArgument("--memory-limit-mb")
                 }
                 memoryLimitMB = val
+            case "--mlx-cache-limit-mb":
+                idx += 1
+                guard idx < arguments.count, let val = UInt64(arguments[idx]) else {
+                    throw WorkerConfigError.invalidArgument("--mlx-cache-limit-mb")
+                }
+                mlxCacheLimitMB = val
+            case "--kv-cache-budget-mb":
+                idx += 1
+                guard idx < arguments.count, let val = UInt64(arguments[idx]), val >= 64 else {
+                    throw WorkerConfigError.invalidArgument("--kv-cache-budget-mb")
+                }
+                kvCacheBudgetMB = val
+            case "--kv-cache-slots":
+                idx += 1
+                guard idx < arguments.count, let val = Int(arguments[idx]), val >= 1 else {
+                    throw WorkerConfigError.invalidArgument("--kv-cache-slots")
+                }
+                kvCacheSlots = val
             case "--threads":
                 idx += 1
                 guard idx < arguments.count, let val = Int(arguments[idx]), val > 0 else {
@@ -301,6 +426,9 @@ public struct WorkerCLIOptions: Sendable, Equatable {
             mdnsHost: mdnsHost,
             mdnsServiceName: mdnsServiceName,
             memoryLimitMB: memoryLimitMB,
+            mlxCacheLimitMB: mlxCacheLimitMB,
+            kvCacheBudgetMB: kvCacheBudgetMB,
+            kvCacheSlots: kvCacheSlots,
             threads: threads,
             probe: probe,
             showHelp: showHelp,

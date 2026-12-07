@@ -244,6 +244,7 @@ pub fn compute_default_budget(profile: &HostProfile, tier: BudgetTier) -> Resour
                 unified_mb: 0,
                 system_ram_mb: (profile.total_system_ram_mb as f64 * ram_ratio) as u64,
                 gpu_vram_mb: gpu_limits,
+                allocator: None,
             },
             max_concurrent_gpu: 1,
             max_concurrent_cpu: (profile.cpu_cores / 2).clamp(1, 4),

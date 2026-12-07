@@ -9,7 +9,10 @@ private actor GPUSlot {
     private var busy = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
-    func withLock<T: Sendable>(_ operation: @Sendable () async throws -> T) async rethrows -> T {
+    func withLock<T: Sendable>(
+        reconcile: Bool = true,
+        _ operation: @Sendable () async throws -> T
+    ) async rethrows -> T {
         if busy {
             await withCheckedContinuation { continuation in
                 waiters.append(continuation)
@@ -17,6 +20,9 @@ private actor GPUSlot {
         }
         busy = true
         defer {
+            if reconcile {
+                MLXMemoryGovernor.shared.reconcileAfterRequest()
+            }
             if waiters.isEmpty {
                 busy = false
             } else {
@@ -84,9 +90,13 @@ private final class WorkerRuntimeDelegate: WorkerServerDelegate, @unchecked Send
         }
     }
 
+    func currentMemoryMetrics() async -> [String: Any] {
+        MLXMemoryGovernor.shared.metricsDictionary()
+    }
+
     func loadedModelsInfo() async -> [[String: Any]] {
         let state = await serverState()
-        let memMB = ProcessMemory.currentUnifiedMB()
+        let memMetrics = MLXMemoryGovernor.shared.metricsDictionary()
         var list: [[String: Any]] = []
         if let llmEngine {
             let mtp = await llmEngine.mtpStatus()
@@ -96,7 +106,7 @@ private final class WorkerRuntimeDelegate: WorkerServerDelegate, @unchecked Send
                 "state": state,
                 "kv_cache_entries": await llmEngine.cachedPrefixCount(),
                 "mtp_enabled": mtp.enabled,
-                "memory": ["unified_mb": memMB],
+                "memory": memMetrics,
             ]
             if let dir = mtp.dir {
                 info["mtp_dir"] = dir
@@ -111,7 +121,7 @@ private final class WorkerRuntimeDelegate: WorkerServerDelegate, @unchecked Send
                 "id": asrEngine.modelId,
                 "capability": "asr",
                 "state": state,
-                "memory": ["unified_mb": memMB],
+                "memory": memMetrics,
             ])
         }
         if let ttsEngine {
@@ -120,7 +130,7 @@ private final class WorkerRuntimeDelegate: WorkerServerDelegate, @unchecked Send
                 "capability": "tts",
                 "state": state,
                 "voice_cache_entries": await ttsEngine.cachedVoiceCount(),
-                "memory": ["unified_mb": memMB],
+                "memory": memMetrics,
             ])
         }
         return list
@@ -190,7 +200,8 @@ private final class WorkerRuntimeDelegate: WorkerServerDelegate, @unchecked Send
                 model: request.model ?? llmEngine.modelId,
                 prefixTokens: res.prefixTokens,
                 kvCacheHit: res.kvCacheHit,
-                prefillMs: res.prefillMs
+                prefillMs: res.prefillMs,
+                cacheStored: res.cacheStored
             )
         }
     }
@@ -214,7 +225,7 @@ private final class WorkerRuntimeDelegate: WorkerServerDelegate, @unchecked Send
         guard let asrEngine else {
             throw WorkerHTTPError.engineUnavailable("ASR engine is not loaded in this worker")
         }
-        return try await gpuSlot.withLock {
+        return try await gpuSlot.withLock(reconcile: false) {
             setRunning(true)
             defer { setRunning(false) }
             do {
@@ -229,7 +240,7 @@ private final class WorkerRuntimeDelegate: WorkerServerDelegate, @unchecked Send
         guard let asrEngine else {
             throw WorkerHTTPError.engineUnavailable("ASR engine is not loaded in this worker")
         }
-        return try await gpuSlot.withLock {
+        return try await gpuSlot.withLock(reconcile: false) {
             setRunning(true)
             defer { setRunning(false) }
             do {
@@ -319,10 +330,22 @@ private final class WorkerRuntimeDelegate: WorkerServerDelegate, @unchecked Send
         }
     }
 
+    func trimCaches(level: TrimCacheLevel) async {
+        await gpuSlot.withLock(reconcile: false) {
+            switch level {
+            case .allocator:
+                MLXMemoryGovernor.shared.reclaimAllocatorCache()
+            case .all:
+                await llmEngine?.trimCaches()
+                await asrEngine?.trimCaches()
+                await ttsEngine?.trimCaches()
+                MLXMemoryGovernor.shared.reclaimAllocatorCache()
+            }
+        }
+    }
+
     func clearCaches() async {
-        await llmEngine?.trimCaches()
-        await asrEngine?.trimCaches()
-        await ttsEngine?.trimCaches()
+        await trimCaches(level: .all)
     }
 
     func requestShutdown() async {
@@ -387,7 +410,7 @@ struct AcpmWorkerMLXEntry {
 
     private static func startStdinControlReader(
         shutdownLatch: ShutdownLatch,
-        onTrimCache: @Sendable @escaping () async -> Void
+        onTrimCache: @Sendable @escaping (TrimCacheLevel) async -> Void
     ) {
         let thread = Thread {
             while let rawLine = readLine(strippingNewline: true) {
@@ -400,7 +423,8 @@ struct AcpmWorkerMLXEntry {
                 }
                 switch cmd.cmd {
                 case .trimCache:
-                    Task { await onTrimCache() }
+                    let level = cmd.effectiveLevel
+                    Task { await onTrimCache(level) }
                 case .shutdown:
                     Task { await shutdownLatch.trigger() }
                     return
@@ -435,6 +459,13 @@ struct AcpmWorkerMLXEntry {
             Foundation.exit(2)
         }
 
+        let policy = WorkerMemoryBudgetPolicy.resolve(
+            memoryLimitMB: options.memoryLimitMB,
+            explicitCacheLimitMB: options.mlxCacheLimitMB,
+            explicitKVCacheBudgetMB: options.kvCacheBudgetMB
+        )
+        MLXMemoryGovernor.shared.configure(policy)
+
         var llmEngine: MLXLLMEngine?
         var asrEngine: MLXASREngine?
         var ttsEngine: MLXTTSEngine?
@@ -442,7 +473,11 @@ struct AcpmWorkerMLXEntry {
 
         switch options.mode {
         case .llm:
-            let e = MLXLLMEngine(modelId: options.modelId)
+            let e = MLXLLMEngine(
+                modelId: options.modelId,
+                maxCacheSlots: options.kvCacheSlots,
+                maxCacheBytes: policy.kvCacheBudgetBytes
+            )
             llmEngine = e
             engine = e
         case .asr:
@@ -468,6 +503,7 @@ struct AcpmWorkerMLXEntry {
         } else {
             loadMs = try await engine.load(from: URL(fileURLWithPath: modelDirPath))
         }
+        MLXMemoryGovernor.shared.reconcileAfterRequest()
 
         let shutdownLatch = ShutdownLatch()
         let delegate = WorkerRuntimeDelegate(
@@ -539,13 +575,13 @@ struct AcpmWorkerMLXEntry {
             .stateFrame(
                 .warm,
                 modelLoadMs: loadMs,
-                memory: WorkerMemorySnapshot(unifiedMB: ProcessMemory.currentUnifiedMB()),
+                memory: MLXMemoryGovernor.shared.snapshot(),
                 ipcEndpoint: endpointReport
             )
         )
 
-        startStdinControlReader(shutdownLatch: shutdownLatch) {
-            await engine.trimCaches()
+        startStdinControlReader(shutdownLatch: shutdownLatch) { level in
+            await delegate.trimCaches(level: level)
         }
 
         let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
@@ -576,6 +612,13 @@ struct AcpmWorkerMLXEntry {
         WorkerFrameEmitter.emit(.stateFrame(.starting))
         WorkerFrameEmitter.emit(.stateFrame(.loading))
 
+        let policy = WorkerMemoryBudgetPolicy.resolve(
+            memoryLimitMB: options.memoryLimitMB,
+            explicitCacheLimitMB: options.mlxCacheLimitMB,
+            explicitKVCacheBudgetMB: options.kvCacheBudgetMB
+        )
+        MLXMemoryGovernor.shared.configure(policy)
+
         var llmEngine: MLXLLMEngine?
         var asrEngine: MLXASREngine?
         var ttsEngine: MLXTTSEngine?
@@ -583,7 +626,11 @@ struct AcpmWorkerMLXEntry {
         var totalLoadMs = 0.0
 
         if let llmDir = options.llmDir {
-            let e = MLXLLMEngine(modelId: "yanmo-correct-4b-cot")
+            let e = MLXLLMEngine(
+                modelId: "yanmo-correct-4b-cot",
+                maxCacheSlots: options.kvCacheSlots,
+                maxCacheBytes: policy.kvCacheBudgetBytes
+            )
             totalLoadMs += try await e.load(
                 from: URL(fileURLWithPath: llmDir),
                 mtpDrafterDirectory: options.mtpDir.map { URL(fileURLWithPath: $0) },
@@ -608,6 +655,7 @@ struct AcpmWorkerMLXEntry {
         guard !caps.isEmpty else {
             throw WorkerConfigError.missingRequired("--llm-dir / --asr-dir / --tts-dir")
         }
+        MLXMemoryGovernor.shared.reconcileAfterRequest()
 
         let listenRaw = options.listenAddress ?? "0.0.0.0:18790"
         let parsedListen = try WorkerHTTPServer.parseListenAddress(listenRaw)
@@ -669,15 +717,13 @@ struct AcpmWorkerMLXEntry {
             .stateFrame(
                 .warm,
                 modelLoadMs: totalLoadMs,
-                memory: WorkerMemorySnapshot(unifiedMB: ProcessMemory.currentUnifiedMB()),
+                memory: MLXMemoryGovernor.shared.snapshot(),
                 ipcEndpoint: "http://\(mdnsHost):\(boundPort)"
             )
         )
 
-        startStdinControlReader(shutdownLatch: shutdownLatch) {
-            await capturedLLM?.trimCaches()
-            await capturedASR?.trimCaches()
-            await capturedTTS?.trimCaches()
+        startStdinControlReader(shutdownLatch: shutdownLatch) { level in
+            await delegate.trimCaches(level: level)
         }
 
         let sigIntSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
@@ -715,21 +761,42 @@ struct AcpmWorkerMLXEntry {
         )
         try FileManager.default.createDirectory(at: artifactsDir, withIntermediateDirectories: true)
 
+        let policy = WorkerMemoryBudgetPolicy.resolve(
+            memoryLimitMB: options.memoryLimitMB,
+            explicitCacheLimitMB: options.mlxCacheLimitMB,
+            explicitKVCacheBudgetMB: options.kvCacheBudgetMB
+        )
+        MLXMemoryGovernor.shared.configure(policy)
+
+        var memoryPolicyReport: [String: Any] = [
+            "cache_limit_mb": policy.cacheLimitMB,
+            "soft_idle_cache_mb": policy.softIdleCacheMB,
+            "kv_cache_budget_mb": policy.kvCacheBudgetMB,
+        ]
+        if let limitMB = policy.memoryLimitMB {
+            memoryPolicyReport["memory_limit_mb"] = limitMB
+        }
         var report: [String: Any] = [
             "timestamp": ISO8601DateFormatter().string(from: Date()),
             "metallib_path": GPU.metallib?.path ?? "default",
             "baseline_process_mb": ProcessMemory.currentUnifiedMB(),
+            "memory_policy": memoryPolicyReport,
         ]
 
         // 1. LLM 4B CoT + KV Prefix Cache Benchmark
         if let llmDir = options.llmDir {
-            let llmEngine = MLXLLMEngine(modelId: "yanmo-correct-4b-cot", maxCacheSlots: 4)
+            let llmEngine = MLXLLMEngine(
+                modelId: "yanmo-correct-4b-cot",
+                maxCacheSlots: options.kvCacheSlots,
+                maxCacheBytes: policy.kvCacheBudgetBytes
+            )
             let preLoadMB = ProcessMemory.currentUnifiedMB()
             let loadMs = try await llmEngine.load(
                 from: URL(fileURLWithPath: llmDir),
                 mtpDrafterDirectory: options.mtpDir.map { URL(fileURLWithPath: $0) },
                 mtpBlockSize: options.mtpBlockSize
             )
+            MLXMemoryGovernor.shared.reconcileAfterRequest()
             let warmMB = ProcessMemory.currentUnifiedMB()
             var peakMB = warmMB
 
@@ -759,9 +826,11 @@ struct AcpmWorkerMLXEntry {
                     )
                 )
                 peakMB = max(peakMB, ProcessMemory.currentUnifiedMB())
+                MLXMemoryGovernor.shared.reconcileAfterRequest()
+                let postSnap = MLXMemoryGovernor.shared.snapshot()
                 let (reasoning, content) = CotSplitter.split(rawText: res.rawText, enabled: true)
                 let thinkClosed = res.rawText.contains("<think>") && res.rawText.contains("</think>")
-                coldResults.append([
+                var row: [String: Any] = [
                     "id": item.id,
                     "input": item.input,
                     "raw_text": res.rawText,
@@ -774,7 +843,20 @@ struct AcpmWorkerMLXEntry {
                     "prefill_ms": res.prefillMs,
                     "decode_ms": res.decodeMs,
                     "kv_cache_hit": res.kvCacheHit,
-                ])
+                    "post_run_unified_mb": postSnap.unifiedMB,
+                    "post_run_allocator_active_mb": postSnap.allocator?.activeMB ?? 0,
+                    "post_run_allocator_cache_mb": postSnap.allocator?.cacheMB ?? 0,
+                ]
+                if let proposed = res.speculativeProposedTokens {
+                    row["speculative_proposed_tokens"] = proposed
+                }
+                if let accepted = res.speculativeAcceptedTokens {
+                    row["speculative_accepted_tokens"] = accepted
+                }
+                if let passthrough = res.speculativePassthroughReason {
+                    row["speculative_passthrough_reason"] = passthrough
+                }
+                coldResults.append(row)
             }
 
             // KV prefix cache test across first 5 cases (miss on #1, hits on #2..5, plus repeat #1 cold vs warm check)
@@ -795,24 +877,46 @@ struct AcpmWorkerMLXEntry {
                     )
                 )
                 peakMB = max(peakMB, ProcessMemory.currentUnifiedMB())
+                MLXMemoryGovernor.shared.reconcileAfterRequest()
+                let postSnap = MLXMemoryGovernor.shared.snapshot()
                 let (_, content) = CotSplitter.split(rawText: res.rawText, enabled: true)
-                kvCacheResults.append([
+                var row: [String: Any] = [
                     "run_index": idx,
                     "id": item.id,
+                    "prompt_tokens": res.promptTokens,
+                    "completion_tokens": res.completionTokens,
                     "kv_cache_hit": res.kvCacheHit,
                     "ttft_ms": res.ttftMs,
                     "decode_ms": res.decodeMs,
                     "raw_text": res.rawText,
                     "content": content,
-                ])
+                    "post_run_unified_mb": postSnap.unifiedMB,
+                    "post_run_allocator_active_mb": postSnap.allocator?.activeMB ?? 0,
+                    "post_run_allocator_cache_mb": postSnap.allocator?.cacheMB ?? 0,
+                ]
+                if let proposed = res.speculativeProposedTokens {
+                    row["speculative_proposed_tokens"] = proposed
+                }
+                if let accepted = res.speculativeAcceptedTokens {
+                    row["speculative_accepted_tokens"] = accepted
+                }
+                if let passthrough = res.speculativePassthroughReason {
+                    row["speculative_passthrough_reason"] = passthrough
+                }
+                kvCacheResults.append(row)
             }
 
+            let finalSnap = MLXMemoryGovernor.shared.snapshot()
             report["llm"] = [
                 "model_dir": llmDir,
                 "load_ms": loadMs,
                 "pre_load_unified_mb": preLoadMB,
                 "warm_unified_mb": warmMB,
                 "running_peak_unified_mb": peakMB,
+                "post_run_unified_mb": finalSnap.unifiedMB,
+                "post_run_allocator_active_mb": finalSnap.allocator?.activeMB ?? 0,
+                "post_run_allocator_cache_mb": finalSnap.allocator?.cacheMB ?? 0,
+                "post_run_allocator_peak_mb": finalSnap.allocator?.peakMB ?? 0,
                 "delta_warm_mb": Int64(warmMB) - Int64(preLoadMB),
                 "delta_peak_mb": Int64(peakMB) - Int64(preLoadMB),
                 "cold_cases": coldResults,
@@ -827,6 +931,7 @@ struct AcpmWorkerMLXEntry {
             let ttsEngine = MLXTTSEngine(modelId: "qwen3-tts-1.7b", maxVoiceCacheSlots: 8)
             let preLoadMB = ProcessMemory.currentUnifiedMB()
             let loadMs = try await ttsEngine.load(from: URL(fileURLWithPath: ttsDir))
+            MLXMemoryGovernor.shared.reconcileAfterRequest()
             let warmMB = ProcessMemory.currentUnifiedMB()
             var peakMB = warmMB
 
@@ -855,6 +960,7 @@ struct AcpmWorkerMLXEntry {
                     )
                 )
                 peakMB = max(peakMB, ProcessMemory.currentUnifiedMB())
+                MLXMemoryGovernor.shared.reconcileAfterRequest()
                 synthesizedWavs.append((id: String(format: "tts_%02d", idx + 1), url: outURL, text: sentence))
                 ttsRuns.append([
                     "index": idx + 1,
@@ -886,6 +992,7 @@ struct AcpmWorkerMLXEntry {
             let asrEngine = MLXASREngine(modelId: "qwen3-asr-1.7b")
             let preLoadMB = ProcessMemory.currentUnifiedMB()
             let loadMs = try await asrEngine.load(from: URL(fileURLWithPath: asrDir))
+            MLXMemoryGovernor.shared.reconcileAfterRequest()
             let warmMB = ProcessMemory.currentUnifiedMB()
             var peakMB = warmMB
 
@@ -905,6 +1012,7 @@ struct AcpmWorkerMLXEntry {
                     prompt: nil
                 )
                 peakMB = max(peakMB, ProcessMemory.currentUnifiedMB())
+                MLXMemoryGovernor.shared.reconcileAfterRequest()
                 let segs: [[String: Any]] = res.segments.map {
                     ["start_ms": $0.startMs, "end_ms": $0.endMs, "text": $0.text]
                 }
@@ -957,9 +1065,9 @@ struct AcpmWorkerMLXEntry {
         print(
             """
             Usage:
-              acpm-worker-mlx --mode <llm|asr|tts> --model-id <id> [--model-dir <path>] [--mtp-dir <path>] [--mtp-block-size <n>] [--ipc-path <sock>] [--listen <host:port>] [--mdns-host <acpm.local>] [--probe]
-              acpm-worker-mlx --mode serve-all --llm-dir <dir> [--mtp-dir <path>] [--mtp-block-size <n>] --asr-dir <dir> --tts-dir <dir> [--listen 0.0.0.0:18790] [--mdns-host acpm.local] [--token <secret>]
-              acpm-worker-mlx --mode benchmark --llm-dir <dir> [--mtp-dir <path>] [--mtp-block-size <n>] --asr-dir <dir> --tts-dir <dir> --corpus <json> [--audio <wav>] [--ref-audio <wav>] [--ref-text <text>] --out-json <path>
+              acpm-worker-mlx --mode <llm|asr|tts> --model-id <id> [--model-dir <path>] [--mtp-dir <path>] [--mtp-block-size <n>] [--kv-cache-slots <n>] [--kv-cache-budget-mb <n>] [--memory-limit-mb <mb>] [--mlx-cache-limit-mb <n>] [--ipc-path <sock>] [--listen <host:port>] [--mdns-host <acpm.local>] [--probe]
+              acpm-worker-mlx --mode serve-all --llm-dir <dir> [--mtp-dir <path>] [--mtp-block-size <n>] [--kv-cache-slots <n>] [--kv-cache-budget-mb <n>] [--memory-limit-mb <mb>] [--mlx-cache-limit-mb <n>] --asr-dir <dir> --tts-dir <dir> [--listen 0.0.0.0:18790] [--mdns-host acpm.local] [--token <secret>]
+              acpm-worker-mlx --mode benchmark --llm-dir <dir> [--mtp-dir <path>] [--mtp-block-size <n>] [--kv-cache-slots <n>] [--kv-cache-budget-mb <n>] [--memory-limit-mb <mb>] [--mlx-cache-limit-mb <n>] --asr-dir <dir> --tts-dir <dir> --corpus <json> [--audio <wav>] [--ref-audio <wav>] [--ref-text <text>] --out-json <path>
             """
         )
     }

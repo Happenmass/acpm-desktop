@@ -2360,4 +2360,108 @@ emit({{"type": "state", "state": "UNLOADING", "ts_ms": 4}})
         supervisor.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    struct DynamicMemoryTelemetry {
+        profile: HostProfile,
+        reported_mb: Arc<Mutex<u64>>,
+    }
+
+    impl SystemTelemetry for DynamicMemoryTelemetry {
+        fn host_profile(&self) -> Result<HostProfile, acpm_pal::PalError> {
+            Ok(self.profile.clone())
+        }
+
+        fn process_memory(&self, _pid: u32) -> Result<ResourceVector, acpm_pal::PalError> {
+            Ok(ResourceVector::unified(*self.reported_mb.lock().unwrap()))
+        }
+
+        fn memory_pressure(&self) -> acpm_protocol::MemoryPressure {
+            acpm_protocol::MemoryPressure::Normal
+        }
+
+        fn thermal_state(&self) -> acpm_protocol::ThermalState {
+            acpm_protocol::ThermalState::Nominal
+        }
+    }
+
+    #[tokio::test]
+    async fn reaper_sends_trim_cache_with_cooldown_on_idle_memory_drift() {
+        let tmp = std::env::temp_dir().join(format!("acpm-drift-trim-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let llm_dir = tmp.join("llm-4b");
+        std::fs::create_dir_all(&llm_dir).unwrap();
+        std::fs::write(llm_dir.join("config.json"), b"{}").unwrap();
+        std::fs::write(llm_dir.join("model.safetensors"), b"stub").unwrap();
+
+        let stdin_log = tmp.join("stdin.log");
+        let mock_bin = write_asr_stream_reaper_mock_worker(&tmp, &stdin_log);
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "yanmo-correct-4b-cot".to_string(),
+            ModelOverrideConfig {
+                path: llm_dir,
+                quant: Some("8bit".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut rt_overrides = BTreeMap::new();
+        rt_overrides.insert("mlx-swift".to_string(), mock_bin);
+
+        let reported_mb = Arc::new(Mutex::new(2048));
+        let telemetry: Arc<dyn SystemTelemetry> = Arc::new(DynamicMemoryTelemetry {
+            profile: MockTelemetry::mac_16gb().host_profile().unwrap(),
+            reported_mb: Arc::clone(&reported_mb),
+        });
+        let paths = RuntimePaths::from_data_dir(&tmp);
+        let diagnostics = Arc::new(DiagnosticsStore::open(&paths.diagnostics_db));
+        let supervisor = RuntimeSupervisor::new(
+            ModelRegistry::embedded_default().unwrap(),
+            MockTelemetry::mac_16gb().host_profile().unwrap(),
+            paths,
+            telemetry,
+            diagnostics,
+            SupervisorConfig {
+                runtime_cli_overrides: rt_overrides,
+                runtime_file_overrides: BTreeMap::new(),
+                worker_sam2_script: None,
+                model_overrides: overrides,
+                budget_tier: BudgetTier::Balanced,
+                budget_override_mb: Some(16000),
+                download_proxy: None,
+                default_idle_timeout_override: None,
+                queue_timeout: Duration::from_secs(10),
+                startup_timeout: Duration::from_secs(10),
+            },
+        );
+
+        let ctx = RequestContext {
+            request_id: "drift-trim-1".to_string(),
+            caller: "test".to_string(),
+            priority: Priority::Interactive,
+        };
+        supervisor
+            .load_model("yanmo-correct-4b-cot", None, &ctx)
+            .await
+            .unwrap();
+
+        // Within drift threshold (WARM baseline 2048 + 1024 = 3072) -> no trim_cache.
+        supervisor.run_reaper_cycle().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let initial_stdin = std::fs::read_to_string(&stdin_log).unwrap_or_default();
+        assert_eq!(initial_stdin.matches("trim_cache").count(), 0);
+
+        // Exceed baseline threshold -> sends allocator-level trim_cache once, then respects cooldown.
+        *reported_mb.lock().unwrap() = 4096;
+        supervisor.run_reaper_cycle().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        supervisor.run_reaper_cycle().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let after_drift = std::fs::read_to_string(&stdin_log).unwrap_or_default();
+        assert_eq!(after_drift.matches("trim_cache").count(), 1);
+        assert!(after_drift.contains(r#""level":"allocator""#));
+
+        supervisor.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

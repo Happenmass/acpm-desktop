@@ -284,7 +284,7 @@ async fn main() {
                         let _ = stdin_shutdown.send(true);
                         return;
                     }
-                    WorkerCommand::TrimCache => {}
+                    WorkerCommand::TrimCache { .. } => {}
                 }
             }
         }

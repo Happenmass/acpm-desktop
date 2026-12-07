@@ -1,13 +1,13 @@
 use crate::diagnostics::DiagnosticsStore;
-use crate::runtimes::{RuntimeRegistry, WorkerLaunchSpec};
+use crate::runtimes::{RuntimeRegistry, WorkerLaunchSpec, RUNTIME_MLX_SWIFT, RUNTIME_PYTHON_TORCH};
 use crate::weight_store::ResolvedModel;
 use crate::worker_client::WorkerEndpoint;
 use acpm_pal::{HostProfile, SystemTelemetry};
 use acpm_protocol::{
-    ApiError, BudgetTier, Capability, DiagnosticFailure, ErrorCode, FailureStage, MemoryPool,
-    MemoryPressure, ModelDownloadState, ModelVariant, PinPolicy, Priority, ResourceVector,
-    SpeechBatchState, SpeechFileResponse, WorkerCommand, WorkerFrame, WorkerMode, WorkerState,
-    FRAME_PREFIX,
+    ApiError, BudgetTier, Capability, ComputeSlot, DiagnosticFailure, ErrorCode, FailureStage,
+    MemoryPool, MemoryPressure, ModelDownloadState, ModelVariant, PinPolicy, Priority,
+    ResourceVector, SpeechBatchState, SpeechFileResponse, TrimCacheLevel, WorkerCommand,
+    WorkerFrame, WorkerMode, WorkerState, FRAME_PREFIX,
 };
 use acpm_scheduler::{plan_admission, AdmissionDecision, AdmissionRequest, LoadedWorkerSnapshot};
 use chrono::Utc;
@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,6 +143,17 @@ pub fn normalize_resource_for_profile(
     out
 }
 
+pub fn primary_pool_mb(profile: &HostProfile, slot: &ComputeSlot, raw: &ResourceVector) -> u64 {
+    let norm = normalize_resource_for_profile(profile, raw);
+    if profile.is_unified_memory {
+        return norm.unified_mb;
+    }
+    match slot {
+        ComputeSlot::Gpu { device_id } => norm.gpu_vram_mb.get(device_id).copied().unwrap_or(0),
+        ComputeSlot::Cpu => norm.system_ram_mb,
+    }
+}
+
 pub fn worker_mode_for_capability(cap: Capability) -> Option<WorkerMode> {
     match cap {
         Capability::Llm => Some(WorkerMode::Llm),
@@ -183,12 +194,17 @@ pub struct ManagedWorkerMutable {
     pub active_asr_stream: Option<(String, i64)>,
     pub last_error: Option<(FailureStage, String, Option<String>)>,
     pub stale_pending_reload: bool,
+    pub warm_baseline_mb: Option<u64>,
+    pub last_drift_trim_at: Option<Instant>,
+    pub drift_trim_backoff_secs: u64,
 }
 
 pub struct ManagedWorker {
     pub model_id: String,
     pub variant: ModelVariant,
+    pub runtime_id: String,
     pub fingerprint: WorkerLaunchFingerprint,
+    pub expected_footprint_mb: u64,
     pub priority: Priority,
     pub endpoint: WorkerEndpoint,
     pub token: String,
@@ -444,6 +460,10 @@ pub struct WorkerPool {
 }
 
 impl WorkerPool {
+    pub fn host_profile(&self) -> &HostProfile {
+        &self.profile
+    }
+
     pub fn new(
         runtimes: RuntimeRegistry,
         profile: HostProfile,
@@ -871,6 +891,8 @@ impl WorkerPool {
             model_id: resolved.entry.id.clone(),
             model_dir: resolved.model_dir.clone(),
             mtp_dir: resolved.mtp_dir.clone(),
+            kv_cache_slots: (resolved.entry.lifecycle.kv_cache_slots > 0)
+                .then_some(resolved.entry.lifecycle.kv_cache_slots),
             ipc_path: sock_path.clone(),
             auth_token_env: "ACPM_WORKER_TOKEN".to_string(),
             auth_token: token.clone(),
@@ -971,10 +993,18 @@ impl WorkerPool {
         };
 
         let now_ms = Utc::now().timestamp_millis();
+        let normalized_fp = normalize_resource_for_profile(&self.profile, &resolved.effective_footprint());
+        let expected_footprint_mb = primary_pool_mb(
+            &self.profile,
+            &resolved.variant.compute_slot,
+            &resolved.effective_footprint(),
+        );
         let worker = Arc::new(ManagedWorker {
             model_id: resolved.entry.id.clone(),
             variant: resolved.variant.clone(),
+            runtime_id: resolved.variant.effective_runtime_id().to_string(),
             fingerprint: resolved.launch_fingerprint(),
+            expected_footprint_mb,
             priority: resolved.entry.lifecycle.default_priority,
             endpoint,
             token,
@@ -985,7 +1015,7 @@ impl WorkerPool {
             mutable: Mutex::new(ManagedWorkerMutable {
                 state: WorkerState::Starting,
                 model_load_ms: None,
-                actual_memory: Some(resolved.effective_footprint()),
+                actual_memory: Some(normalized_fp),
                 pin_policy: resolved.pin_policy,
                 idle_timeout_sec: resolved.idle_timeout_sec,
                 kv_cache_entries: 0,
@@ -995,6 +1025,9 @@ impl WorkerPool {
                 active_asr_stream: None,
                 last_error: None,
                 stale_pending_reload: false,
+                warm_baseline_mb: None,
+                last_drift_trim_at: None,
+                drift_trim_backoff_secs: 60,
             }),
         });
 
@@ -1051,9 +1084,21 @@ impl WorkerPool {
                                         if let Some(mem) = memory {
                                             st.actual_memory = Some(mem);
                                         }
-                                        st.actual_memory
+                                        let mem_for_emit = st
+                                            .actual_memory
                                             .clone()
-                                            .unwrap_or_else(|| worker_ref.variant.footprint.clone())
+                                            .unwrap_or_else(|| worker_ref.variant.footprint.clone());
+                                        if state == WorkerState::Warm && st.warm_baseline_mb.is_none() {
+                                            let warm_mb = primary_pool_mb(
+                                                &pool.profile,
+                                                &worker_ref.variant.compute_slot,
+                                                &mem_for_emit,
+                                            );
+                                            if warm_mb > 0 {
+                                                st.warm_baseline_mb = Some(warm_mb);
+                                            }
+                                        }
+                                        mem_for_emit
                                     };
                                     pool.emit_model_state(&worker_ref.model_id, state, emit_mem);
                                     pool.notify_state_changed();
@@ -1623,19 +1668,43 @@ impl WorkerPool {
 
         let mut to_evict: Vec<(String, ReapReason)> = Vec::new();
         for w in workers_snapshot {
+            let mut sampled_actual_mb: Option<u64> = None;
             if let Ok(mem) = self.telemetry.process_memory(w.pid) {
-                if mem.total_mb() > 0 {
+                let mem_mb = primary_pool_mb(&self.profile, &w.variant.compute_slot, &mem);
+                if mem_mb > 0 {
+                    sampled_actual_mb = Some(mem_mb);
                     let mut st = w.mutable.lock().unwrap();
                     st.actual_memory = Some(mem);
+                    if st.state == WorkerState::Warm && st.warm_baseline_mb.is_none() {
+                        st.warm_baseline_mb = Some(mem_mb);
+                    }
                 }
             }
 
-            let (state, in_flight, last_active_at_ms, pin_policy, idle_timeout_sec, has_stream) = {
+            let (
+                state,
+                in_flight,
+                last_active_at_ms,
+                pin_policy,
+                idle_timeout_sec,
+                has_stream,
+                actual_mb,
+                warm_baseline_mb,
+                last_drift_trim_at,
+                drift_trim_backoff_secs,
+            ) = {
                 let mut st = w.mutable.lock().unwrap();
                 let live_stream = has_live_asr_stream(&st, now_ms);
                 if !live_stream && st.active_asr_stream.is_some() {
                     st.active_asr_stream = None;
                 }
+                let current_mb = sampled_actual_mb
+                    .or_else(|| {
+                        st.actual_memory
+                            .as_ref()
+                            .map(|m| primary_pool_mb(&self.profile, &w.variant.compute_slot, m))
+                    })
+                    .unwrap_or(w.expected_footprint_mb);
                 (
                     st.state,
                     st.in_flight,
@@ -1643,6 +1712,10 @@ impl WorkerPool {
                     st.pin_policy,
                     st.idle_timeout_sec,
                     live_stream,
+                    current_mb,
+                    st.warm_baseline_mb,
+                    st.last_drift_trim_at,
+                    st.drift_trim_backoff_secs,
                 )
             };
             if in_flight > 0 || state != WorkerState::Warm || has_stream {
@@ -1657,14 +1730,49 @@ impl WorkerPool {
                 to_evict.push((w.model_id.clone(), ReapReason::PressureWarnNonInteractive));
                 continue;
             }
-            if pressure == MemoryPressure::Warn && w.priority == Priority::Interactive {
-                let _ = w.stdin_tx.send(WorkerCommand::TrimCache);
-            }
-
             if pin_policy != PinPolicy::Pinned && idle_timeout_sec > 0 {
                 let idle_ms = now_ms.saturating_sub(last_active_at_ms);
                 if idle_ms >= (idle_timeout_sec as i64) * 1000 {
                     to_evict.push((w.model_id.clone(), ReapReason::IdleTimeout));
+                    continue;
+                }
+            }
+
+            let mut sent_trim = false;
+            if pressure == MemoryPressure::Warn && w.priority == Priority::Interactive {
+                let _ = w.stdin_tx.send(WorkerCommand::TrimCache {
+                    level: Some(TrimCacheLevel::All),
+                });
+                sent_trim = true;
+            }
+            if !sent_trim
+                && (w.runtime_id == RUNTIME_MLX_SWIFT || w.runtime_id == RUNTIME_PYTHON_TORCH)
+            {
+                let baseline_mb = warm_baseline_mb.unwrap_or(w.expected_footprint_mb);
+                let drift_threshold_mb = baseline_mb.saturating_add((baseline_mb / 4).max(1024));
+                if actual_mb <= drift_threshold_mb {
+                    if drift_trim_backoff_secs != 60 {
+                        w.mutable.lock().unwrap().drift_trim_backoff_secs = 60;
+                    }
+                } else if last_drift_trim_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(drift_trim_backoff_secs))
+                {
+                    {
+                        let mut st = w.mutable.lock().unwrap();
+                        st.last_drift_trim_at = Some(Instant::now());
+                        st.drift_trim_backoff_secs =
+                            drift_trim_backoff_secs.saturating_mul(2).min(900);
+                    }
+                    warn!(
+                        model = %w.model_id,
+                        actual_mb,
+                        baseline_mb,
+                        drift_threshold_mb,
+                        "idle worker exceeded memory drift threshold; requesting allocator cache trim"
+                    );
+                    let _ = w.stdin_tx.send(WorkerCommand::TrimCache {
+                        level: Some(TrimCacheLevel::Allocator),
+                    });
                 }
             }
         }

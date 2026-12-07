@@ -1169,12 +1169,7 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
             lastTokenOnly
             ? quantizedVocabularyProjectionInput(hiddenStates, projection: projection)
             : hiddenStates
-        let logits: MLXArray
-        if let lmHead {
-            logits = lmHead(projectionInput)
-        } else {
-            logits = model.embedTokens.asLinear(projectionInput)
-        }
+        let logits = projectLogits(projectionInput)
 
         guard emitDrafterState else {
             return LMOutput(logits: logits)
@@ -1382,6 +1377,29 @@ extension Qwen35Model: ModelComponentsProviding {
 
 extension Qwen35Model: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }
+}
+
+extension Qwen35TextModel: HiddenStateLanguageModel {
+    package func hiddenStates(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        model(inputs, cache: cache)
+    }
+
+    package func projectLogits(_ hiddenStates: MLXArray) -> MLXArray {
+        if let lmHead {
+            return lmHead(hiddenStates)
+        }
+        return model.embedTokens.asLinear(hiddenStates)
+    }
+}
+
+extension Qwen35Model: HiddenStateLanguageModel {
+    package func hiddenStates(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        languageModel.hiddenStates(inputs, cache: cache)
+    }
+
+    package func projectLogits(_ hiddenStates: MLXArray) -> MLXArray {
+        languageModel.projectLogits(hiddenStates)
+    }
 }
 
 // MARK: - Chat conventions

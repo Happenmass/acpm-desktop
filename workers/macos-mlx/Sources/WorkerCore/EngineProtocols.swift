@@ -101,11 +101,18 @@ public struct LLMPrefillResult: Sendable {
     public let prefixTokens: Int
     public let kvCacheHit: Bool
     public let prefillMs: Double
+    public let cacheStored: Bool
 
-    public init(prefixTokens: Int, kvCacheHit: Bool, prefillMs: Double) {
+    public init(
+        prefixTokens: Int,
+        kvCacheHit: Bool,
+        prefillMs: Double,
+        cacheStored: Bool = true
+    ) {
         self.prefixTokens = prefixTokens
         self.kvCacheHit = kvCacheHit
         self.prefillMs = prefillMs
+        self.cacheStored = cacheStored
     }
 }
 

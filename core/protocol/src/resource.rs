@@ -69,6 +69,16 @@ fn is_zero(value: &u64) -> bool {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllocatorMemorySnapshot {
+    #[serde(default)]
+    pub active_mb: u64,
+    #[serde(default)]
+    pub cache_mb: u64,
+    #[serde(default)]
+    pub peak_mb: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceVector {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub unified_mb: u64,
@@ -76,6 +86,8 @@ pub struct ResourceVector {
     pub system_ram_mb: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub gpu_vram_mb: BTreeMap<u32, u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocator: Option<AllocatorMemorySnapshot>,
 }
 
 impl ResourceVector {
@@ -95,6 +107,7 @@ impl ResourceVector {
             unified_mb: 0,
             system_ram_mb,
             gpu_vram_mb: gpu,
+            allocator: None,
         }
     }
 
@@ -107,6 +120,7 @@ impl ResourceVector {
             unified_mb: self.unified_mb.saturating_add(other.unified_mb),
             system_ram_mb: self.system_ram_mb.saturating_add(other.system_ram_mb),
             gpu_vram_mb: gpu,
+            allocator: None,
         }
     }
 
@@ -124,6 +138,7 @@ impl ResourceVector {
             unified_mb: self.unified_mb.saturating_sub(other.unified_mb),
             system_ram_mb: self.system_ram_mb.saturating_sub(other.system_ram_mb),
             gpu_vram_mb: gpu,
+            allocator: None,
         }
     }
 

@@ -20,6 +20,7 @@ pub struct WorkerLaunchSpec {
     pub model_id: String,
     pub model_dir: PathBuf,
     pub mtp_dir: Option<PathBuf>,
+    pub kv_cache_slots: Option<usize>,
     pub ipc_path: PathBuf,
     pub auth_token_env: String,
     pub auth_token: String,
@@ -249,9 +250,12 @@ impl RuntimeRegistry {
             .arg(&spec.model_id)
             .arg("--model-dir")
             .arg(&spec.model_dir);
-        if spec.mode == WorkerMode::Llm {
+        if spec.mode == WorkerMode::Llm && runtime_id == RUNTIME_MLX_SWIFT {
             if let Some(ref mtp_dir) = spec.mtp_dir {
                 cmd.arg("--mtp-dir").arg(mtp_dir);
+            }
+            if let Some(slots) = spec.kv_cache_slots.filter(|&s| s > 0) {
+                cmd.arg("--kv-cache-slots").arg(slots.to_string());
             }
         }
         cmd.arg("--ipc-path")
@@ -913,6 +917,7 @@ mod tests {
                     model_id: "video-seg-sam2.1-large".to_string(),
                     model_dir: root.join("weights"),
                     mtp_dir: None,
+                    kv_cache_slots: None,
                     ipc_path: root.join("w.sock"),
                     auth_token_env: "ACPM_WORKER_TOKEN".to_string(),
                     auth_token: "tok".to_string(),
@@ -959,6 +964,7 @@ mod tests {
                     model_id: "yanmo-correct-4b-cot".to_string(),
                     model_dir: root.join("llm-v17"),
                     mtp_dir: Some(mtp_path.clone()),
+                    kv_cache_slots: Some(4),
                     ipc_path: root.join("llm.sock"),
                     auth_token_env: "ACPM_WORKER_TOKEN".to_string(),
                     auth_token: "tok".to_string(),
@@ -975,6 +981,9 @@ mod tests {
         assert!(args_with
             .windows(2)
             .any(|w| w == ["--mtp-dir", &mtp_path.display().to_string()]));
+        assert!(args_with
+            .windows(2)
+            .any(|w| w == ["--kv-cache-slots", "4"]));
 
         let cmd_without_mtp = reg
             .build_launch_command(
@@ -984,6 +993,7 @@ mod tests {
                     model_id: "yanmo-correct-4b-cot".to_string(),
                     model_dir: root.join("llm-v17"),
                     mtp_dir: None,
+                    kv_cache_slots: None,
                     ipc_path: root.join("llm2.sock"),
                     auth_token_env: "ACPM_WORKER_TOKEN".to_string(),
                     auth_token: "tok".to_string(),
@@ -998,6 +1008,7 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(!args_without.iter().any(|a| a == "--mtp-dir"));
+        assert!(!args_without.iter().any(|a| a == "--kv-cache-slots"));
 
         let (_, asr_variant) = model_reg
             .resolve_variant("qwen3-asr-0.6b", "darwin-arm64", None)
@@ -1010,6 +1021,7 @@ mod tests {
                     model_id: "qwen3-asr-0.6b".to_string(),
                     model_dir: root.join("asr"),
                     mtp_dir: Some(mtp_path),
+                    kv_cache_slots: Some(4),
                     ipc_path: root.join("asr.sock"),
                     auth_token_env: "ACPM_WORKER_TOKEN".to_string(),
                     auth_token: "tok".to_string(),
@@ -1024,6 +1036,40 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(!args_asr.iter().any(|a| a == "--mtp-dir"));
+        assert!(!args_asr.iter().any(|a| a == "--kv-cache-slots"));
+
+        let (_, cuda_variant) = model_reg
+            .resolve_variant("yanmo-correct-4b-cot", "windows-x64", None)
+            .unwrap();
+        let cuda_bin = root.join("cuda-llamacpp.exe");
+        std::fs::write(&cuda_bin, b"#!/bin/sh\n").unwrap();
+        let mut cuda_overrides = BTreeMap::new();
+        cuda_overrides.insert("cuda-llamacpp".to_string(), cuda_bin);
+        let cuda_reg = RuntimeRegistry::new(root.join("data2"), BTreeMap::new(), cuda_overrides, None);
+        let cmd_cuda = cuda_reg
+            .build_launch_command(
+                cuda_variant,
+                &WorkerLaunchSpec {
+                    mode: WorkerMode::Llm,
+                    model_id: "yanmo-correct-4b-cot".to_string(),
+                    model_dir: root.join("gguf"),
+                    mtp_dir: Some(root.join("mtp-unused")),
+                    kv_cache_slots: Some(4),
+                    ipc_path: root.join("cuda.sock"),
+                    auth_token_env: "ACPM_WORKER_TOKEN".to_string(),
+                    auth_token: "tok".to_string(),
+                    memory_limit_mb: 6144,
+                    threads: 4,
+                },
+            )
+            .unwrap();
+        let args_cuda: Vec<String> = cmd_cuda
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args_cuda.iter().any(|a| a == "--mtp-dir"));
+        assert!(!args_cuda.iter().any(|a| a == "--kv-cache-slots"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

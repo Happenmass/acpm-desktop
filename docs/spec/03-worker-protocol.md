@@ -19,6 +19,10 @@
   --threads <cpu_threads>
 ```
 
+- **可选扩展参数（仅 `mlx-swift` LLM Worker）**：
+  - `--mtp-dir <path>`：可选 MTP 草稿模型目录（未启用或不兼容运行时不得传入）。
+  - `--kv-cache-slots <n>`：前缀 KV Cache 最大槽位数（由注册表 `kv_cache_slots` 下发）。
+- **`--memory-limit-mb` 语义**：由 `acpmd` 按当前算力池与模型足迹动态计算后下发单 Worker 软上限（不再盲传整机预算）。
 - **Auth Token 传递**：通过环境变量 `ACPM_WORKER_TOKEN` 传入随机 256-bit hex 秘钥（严禁放到命令行参数中，防止 `ps` 暴露）。
 - **工作隔离**：
   - macOS：Worker 放入独立 Process Group；模型目录只读打开；Worker 绝不读取 `acpmd` 的用户配置文件或历史数据库。
@@ -57,18 +61,21 @@ Worker 仅将结构化生命周期帧输出到 `stdout`，每行必须以固定�
 
 ```text
 ACPM_FRAME\t{"type":"state","state":"LOADING","ts_ms":1763872800100}
-ACPM_FRAME\t{"type":"state","state":"WARM","model_load_ms":742.5,"memory":{"unified_mb":2840}}
+ACPM_FRAME\t{"type":"state","state":"WARM","model_load_ms":742.5,"memory":{"unified_mb":2840,"allocator":{"active_mb":2490,"cache_mb":0,"peak_mb":2980}}}
 ACPM_FRAME\t{"type":"metric","memory":{"unified_mb":2910},"kv_cache_entries":1,"voice_cache_entries":0}
 ACPM_FRAME\t{"type":"error","stage":"MODEL_LOAD","detail":"SAFETENSORS_CORRUPTED","native_code":"mlx:2","fatal":true}
 ```
 
+- `memory.allocator`（可选后端无关对象）：汇报推理分配器级细粒度指标 `{ "active_mb", "cache_mb", "peak_mb" }`。
 - 第三方底层库（如 `onnxruntime`、`llama.cpp`、`mlx`）偶尔向 `stdout`/`stderr` 打印的非 `ACPM_FRAME\t` 日志行，`acpmd` 一律按普通调试日志透传到日志环，不视为协议错误。
 
 ### 3.2 `stdin` 控制指令与父进程死亡防孤儿
 
 - `acpmd` 向 Worker `stdin` 发送单行 JSON 指令：
   - `{"cmd":"shutdown"}`：优雅退出，停止接收新请求，清理资源并在退出码 `0` 终止。
-  - `{"cmd":"trim_cache"}`：内存压力 `WARN` 时触发，释放非必要缓存（如清空 `MLX.GPU.clearCache()` 或驱逐非固定 KV/音色缓存）而不杀死进程。
+  - `{"cmd":"trim_cache","level":"allocator"|"all"}`（`level` 省略时默认 `"all"`）：
+    - `"allocator"`：仅回收底层分配器空闲缓冲池（如 `Memory.clearCache()`），保留热 KV/音色语义缓存，用于空闲内存漂移治理；
+    - `"all"`：内存压力 `WARN` 时触发，同时清理分配器缓冲池与非固定语义缓存而不杀死进程。
 - **EOF 自杀不变式**：Worker 启动后台线程持续读取 `stdin`；一旦检测到 `EOF`（意味着 `acpmd` 已崩溃或管道断开），Worker 必须在 **500ms 内自行退出**，防止残留 GB 级孤儿进程占满内存/显存。
 
 ---

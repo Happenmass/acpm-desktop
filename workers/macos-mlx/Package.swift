@@ -63,7 +63,17 @@ let package = Package(
         ),
         .testTarget(
             name: "WorkerCoreTests",
-            dependencies: ["WorkerCore", "EngineLLM", "EngineASR", "EngineTTS"]
+            dependencies: ["WorkerCore", "EngineASR", "EngineTTS"]
+        ),
+        .testTarget(
+            name: "EngineLLMTests",
+            dependencies: [
+                "WorkerCore",
+                "EngineLLM",
+                .product(name: "MLX", package: "mlx-swift"),
+                .product(name: "MLXLLM", package: "mlx-swift-lm"),
+                .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+            ]
         ),
     ]
 )

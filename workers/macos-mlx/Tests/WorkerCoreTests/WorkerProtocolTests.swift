@@ -63,6 +63,115 @@ struct WorkerProtocolTests {
                 "--mtp-block-size", "1",
             ])
         }
+
+        let budgetOpts = try WorkerCLIOptions.parse(arguments: [
+            "acpm-worker-mlx",
+            "--mode", "llm",
+            "--model-id", "yanmo-correct-4b-cot",
+            "--model-dir", "/tmp/llm",
+            "--kv-cache-slots", "6",
+            "--kv-cache-budget-mb", "1536",
+            "--memory-limit-mb", "8257",
+            "--mlx-cache-limit-mb", "192",
+        ])
+        #expect(defaultOpts.kvCacheSlots == 4)
+        #expect(defaultOpts.memoryLimitMB == nil)
+        #expect(defaultOpts.mlxCacheLimitMB == nil)
+        #expect(defaultOpts.kvCacheBudgetMB == nil)
+        #expect(budgetOpts.kvCacheSlots == 6)
+        #expect(budgetOpts.memoryLimitMB == 8257)
+        #expect(budgetOpts.mlxCacheLimitMB == 192)
+        #expect(budgetOpts.kvCacheBudgetMB == 1536)
+
+        #expect(throws: (any Error).self) {
+            _ = try WorkerCLIOptions.parse(arguments: [
+                "acpm-worker-mlx",
+                "--mode", "llm",
+                "--model-id", "yanmo-correct-4b-cot",
+                "--model-dir", "/tmp/llm",
+                "--kv-cache-budget-mb", "32",
+            ])
+        }
+
+        #expect(throws: (any Error).self) {
+            _ = try WorkerCLIOptions.parse(arguments: [
+                "acpm-worker-mlx",
+                "--mode", "llm",
+                "--model-id", "yanmo-correct-4b-cot",
+                "--model-dir", "/tmp/llm",
+                "--kv-cache-slots", "0",
+            ])
+        }
+    }
+
+    @Test func memoryBudgetPolicyAndSnapshotRoundTrip() throws {
+        let pUnset = WorkerMemoryBudgetPolicy.resolve(memoryLimitMB: nil, environment: [:])
+        #expect(pUnset.memoryLimitMB == nil)
+        #expect(pUnset.cacheLimitMB == 512)
+        #expect(pUnset.softIdleCacheMB == 64)
+        #expect(pUnset.kvCacheBudgetMB == 1024)
+
+        let pDefault = WorkerMemoryBudgetPolicy.resolve(memoryLimitMB: 8257, environment: [:])
+        #expect(pDefault.memoryLimitMB == 8257)
+        #expect(pDefault.cacheLimitMB == 516)
+        #expect(pDefault.softIdleCacheMB == 64)
+        #expect(pDefault.kvCacheBudgetMB == 1032)
+
+        let pHighMem = WorkerMemoryBudgetPolicy.resolve(memoryLimitMB: 32_768, environment: [:])
+        #expect(pHighMem.cacheLimitMB == 1024)
+        #expect(pHighMem.softIdleCacheMB == 64)
+        #expect(pHighMem.kvCacheBudgetMB == 4096)
+
+        let pSmall = WorkerMemoryBudgetPolicy.resolve(memoryLimitMB: 1024, environment: [:])
+        #expect(pSmall.memoryLimitMB == 1024)
+        #expect(pSmall.cacheLimitMB == 64)
+        #expect(pSmall.softIdleCacheMB == 64)
+        #expect(pSmall.kvCacheBudgetMB == 256)
+
+        let pFloor = WorkerMemoryBudgetPolicy.resolve(memoryLimitMB: 256, environment: [:])
+        #expect(pFloor.memoryLimitMB == 1024)
+
+        let pEnv = WorkerMemoryBudgetPolicy.resolve(
+            memoryLimitMB: 8192,
+            environment: [
+                "ACPM_MLX_CACHE_LIMIT_MB": "1024",
+                "ACPM_MLX_KV_CACHE_BUDGET_MB": "2048",
+            ]
+        )
+        #expect(pEnv.cacheLimitMB == 1024)
+        #expect(pEnv.softIdleCacheMB == 256)
+        #expect(pEnv.kvCacheBudgetMB == 2048)
+
+        let pExplicit = WorkerMemoryBudgetPolicy.resolve(
+            memoryLimitMB: 8192,
+            explicitCacheLimitMB: 2048,
+            explicitKVCacheBudgetMB: 1536,
+            environment: ["ACPM_MLX_CACHE_LIMIT_MB": "512"]
+        )
+        #expect(pExplicit.cacheLimitMB == 2048)
+        #expect(pExplicit.softIdleCacheMB == 512)
+        #expect(pExplicit.kvCacheBudgetMB == 1536)
+
+        let snap = WorkerMemorySnapshot(
+            unifiedMB: 5100,
+            allocator: AllocatorMemorySnapshot(activeMB: 4800, cacheMB: 32, peakMB: 5250)
+        )
+        let data = try JSONEncoder().encode(snap)
+        let decoded = try JSONDecoder().decode(WorkerMemorySnapshot.self, from: data)
+        #expect(decoded == snap)
+
+        let legacyJson = Data("{\"unified_mb\":2950}".utf8)
+        let legacyDecoded = try JSONDecoder().decode(WorkerMemorySnapshot.self, from: legacyJson)
+        #expect(legacyDecoded.unifiedMB == 2950)
+        #expect(legacyDecoded.allocator == nil)
+
+        let cmdLegacy = try JSONDecoder().decode(WorkerCommand.self, from: Data("{\"cmd\":\"trim_cache\"}".utf8))
+        #expect(cmdLegacy.effectiveLevel == .all)
+        let cmdAlloc = try JSONDecoder().decode(
+            WorkerCommand.self,
+            from: Data("{\"cmd\":\"trim_cache\",\"level\":\"allocator\"}".utf8)
+        )
+        #expect(cmdAlloc.effectiveLevel == .allocator)
     }
 
     @Test func voicePromptCacheKeyDeterministic() {
