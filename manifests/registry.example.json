@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "manifest_revision": "2026-12-07-v17",
-  "published_at": "2026-12-07T14:00:00Z",
+  "published_at": "2026-12-07T14:30:00Z",
   "models": [
     {
       "id": "yanmo-correct-4b-cot",
@@ -66,7 +66,7 @@
           "runtime_id": "mlx-swift",
           "revision": "v17",
           "release_notes": "V17 主干（修复 401 单路死循环与单路强负例 0/15）+ 官方训练原生 BF16 MTP 投机解码头（79.16% 接受率）",
-          "min_runtime_version": "0.2.6",
+          "min_runtime_version": "0.2.7",
           "mtp_footprint_mb": 240,
           "weight_spec": {
             "format": "safetensors",
