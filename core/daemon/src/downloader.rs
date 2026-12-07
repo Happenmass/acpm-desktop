@@ -1,7 +1,7 @@
 use crate::supervisor::{RequestContext, RuntimeSupervisor};
 use crate::weight_store::{
-    compute_file_sha256, read_installed_ledger, write_installed_ledger, InstalledFileRecord,
-    InstalledLedger,
+    compute_file_sha256, inspect_model_installation, read_installed_ledger, write_installed_ledger,
+    InstalledFileRecord, InstalledLedger,
 };
 use acpm_protocol::{
     ApiError, Capability, ErrorCode, FailureStage, ModelDownloadState, ModelDownloadStatus,
@@ -204,8 +204,23 @@ impl DownloadManager {
     ) -> Result<ModelDownloadState, DownloadError> {
         let platform = self.supervisor.profile().platform.clone();
         let reg = self.supervisor.registry();
+        let effective_quant: Option<String> = quant.or_else(|| {
+            let overrides = self.supervisor.model_overrides_snapshot();
+            inspect_model_installation(
+                &reg,
+                &platform,
+                &self.supervisor.paths().models_dir,
+                &overrides,
+                model_id,
+                None,
+                None,
+            )
+            .ok()
+            .and_then(|(resolved, _)| resolved.variant.quant)
+            .or_else(|| overrides.get(model_id).and_then(|ov| ov.quant.clone()))
+        });
         let (entry, variant) = reg
-            .resolve_variant(model_id, &platform, quant.as_deref())
+            .resolve_variant(model_id, &platform, effective_quant.as_deref())
             .map_err(|e| match e {
                 RegistryError::ModelNotFound(id) => DownloadError::NotFound {
                     code: "UNKNOWN_MODEL_ID",
@@ -1395,6 +1410,19 @@ mod tests {
       "lifecycle": {{"default_priority": "interactive", "idle_timeout_sec": 300, "pin_policy": "auto"}},
       "variants": [
         {{
+          "variant_id": "darwin-arm64-mlx-4bit",
+          "platform": "darwin-arm64",
+          "accelerator": "mlx",
+          "quant": "4bit",
+          "engine": "mlx-swift",
+          "compute_slot": {{"type": "gpu", "device_id": 0}},
+          "footprint": {{"unified_mb": 2950}},
+          "disk_mb": 100,
+          "files": [
+            {{"path": "config.json", "size": 1024, "sha256": "0000000000000000000000000000000000000000000000000000000000000000", "url": "https://models.example.invalid/4bit/config.json"}}
+          ]
+        }},
+        {{
           "variant_id": "darwin-arm64-mlx-8bit",
           "platform": "darwin-arm64",
           "accelerator": "mlx",
@@ -1424,15 +1452,16 @@ mod tests {
         let supervisor = make_supervisor(&tmp, &manifest);
         let downloader = DownloadManager::new(supervisor.clone());
 
-        downloader
+        let started = downloader
             .start_update(
                 "yanmo-correct-4b-cot",
-                Some("8bit".to_string()),
+                None,
                 false,
                 "upd-1".to_string(),
                 "test".to_string(),
             )
             .unwrap();
+        assert_eq!(started.variant_id, "darwin-arm64-mlx-8bit");
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let final_st = loop {
