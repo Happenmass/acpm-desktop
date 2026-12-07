@@ -40,6 +40,84 @@ impl ModelRegistry {
         Self::from_json_str(EMBEDDED_MANIFEST_JSON)
     }
 
+    pub fn manifest(&self) -> &RegistryManifest {
+        &self.manifest
+    }
+
+    pub fn published_at(&self) -> Option<&str> {
+        self.manifest
+            .published_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn manifest_revision(&self) -> Option<&str> {
+        self.manifest
+            .manifest_revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.manifest.schema_version != 1 {
+            return Err(format!(
+                "Unsupported registry schema_version: {}",
+                self.manifest.schema_version
+            ));
+        }
+        if self.manifest.models.is_empty() {
+            return Err("Registry manifest must declare at least one model.".to_string());
+        }
+        for entry in &self.manifest.models {
+            if entry.id.trim().is_empty() {
+                return Err("Registry model entry has empty id.".to_string());
+            }
+            for variant in &entry.variants {
+                if variant.variant_id.trim().is_empty() {
+                    return Err(format!("Model '{}' has empty variant_id.", entry.id));
+                }
+                for file in variant.all_files() {
+                    let rel = file.path.trim();
+                    if rel.is_empty() {
+                        return Err(format!(
+                            "Model '{}' variant '{}' has empty file path.",
+                            entry.id, variant.variant_id
+                        ));
+                    }
+                    let p = Path::new(rel);
+                    if p.is_absolute()
+                        || p.components().any(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::ParentDir
+                                    | std::path::Component::RootDir
+                                    | std::path::Component::Prefix(_)
+                            )
+                        })
+                    {
+                        return Err(format!(
+                            "Unsafe relative path '{}' in '{}' ({})",
+                            rel, entry.id, variant.variant_id
+                        ));
+                    }
+                    let url_lc = file.url.trim().to_ascii_lowercase();
+                    let allowed_url = url_lc.starts_with("https://")
+                        || url_lc.starts_with("http://127.0.0.1")
+                        || url_lc.starts_with("http://localhost");
+                    if !allowed_url {
+                        return Err(format!(
+                            "Disallowed URL scheme '{}' in '{}' ({})",
+                            file.url, entry.id, variant.variant_id
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn models(&self) -> &[ModelEntry] {
         &self.manifest.models
     }
@@ -99,7 +177,7 @@ impl ModelRegistry {
         if !dir.is_dir() {
             return false;
         }
-        variant.files.iter().all(|file| {
+        variant.all_files().into_iter().all(|file| {
             let path = dir.join(&file.path);
             match std::fs::metadata(&path) {
                 Ok(meta) => meta.is_file() && meta.len() == file.size,
@@ -107,6 +185,29 @@ impl ModelRegistry {
             }
         })
     }
+}
+
+pub fn semver_satisfies(current: &str, min_required: &str) -> bool {
+    let parse_triple = |raw: &str| -> Option<(u64, u64, u64)> {
+        let core = raw
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+'])
+            .next()
+            .unwrap_or("");
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u64>().ok()?;
+        let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+        Some((major, minor, patch))
+    };
+    let Some(cur) = parse_triple(current) else {
+        return false;
+    };
+    let Some(min_req) = parse_triple(min_required) else {
+        return true;
+    };
+    cur >= min_req
 }
 
 pub fn compute_default_budget(profile: &HostProfile, tier: BudgetTier) -> ResourceBudget {
@@ -304,5 +405,85 @@ mod tests {
         let win12 = MockTelemetry::windows_cuda_12gb().host_profile().unwrap();
         let b_win = compute_default_budget(&win12, BudgetTier::Balanced);
         assert_eq!(b_win.limits.gpu_vram_mb.get(&0).copied(), Some(9830));
+    }
+
+    #[test]
+    fn validates_semver_manifest_and_mtp_files_installation() {
+        assert!(semver_satisfies("0.2.6", "0.2.6"));
+        assert!(semver_satisfies("0.3.0", "0.2.9"));
+        assert!(semver_satisfies("v1.0.0-beta.1", "0.9.9"));
+        assert!(!semver_satisfies("0.2.6", "0.2.7"));
+
+        let default_reg = ModelRegistry::embedded_default().unwrap();
+        default_reg.validate().expect("embedded manifest should validate");
+        assert!(default_reg.published_at().is_some_and(|s| !s.is_empty()));
+        assert!(default_reg.manifest_revision().is_some_and(|s| !s.is_empty()));
+        let (_, yanmo_8bit) = default_reg
+            .resolve_variant("yanmo-correct-4b-cot", "darwin-arm64", Some("8bit"))
+            .unwrap();
+        assert!(yanmo_8bit.has_mtp_files());
+        assert_eq!(yanmo_8bit.effective_revision(), "v17");
+
+        let bad_manifest = r#"{
+          "schema_version": 1,
+          "models": [{
+            "id": "bad",
+            "capability": "vad",
+            "display_name": "Bad",
+            "description": "Bad",
+            "features": {},
+            "lifecycle": {"idle_timeout_sec": 60},
+            "variants": [{
+              "variant_id": "v1",
+              "platform": "any",
+              "accelerator": "cpu",
+              "engine": "onnx",
+              "compute_slot": {"type": "cpu"},
+              "footprint": {"unified_mb": 10},
+              "disk_mb": 1,
+              "files": [{"path": "../escape.bin", "size": 1, "sha256": "aa", "url": "https://example.com/a"}]
+            }]
+          }]
+        }"#;
+        let bad_reg = ModelRegistry::from_json_str(bad_manifest).unwrap();
+        assert!(bad_reg.validate().is_err());
+
+        let mtp_manifest = r#"{
+          "schema_version": 1,
+          "models": [{
+            "id": "m1",
+            "capability": "llm",
+            "display_name": "M1",
+            "description": "M1",
+            "features": {},
+            "lifecycle": {"idle_timeout_sec": 60},
+            "variants": [{
+              "variant_id": "darwin-arm64-mlx-8bit",
+              "platform": "darwin-arm64",
+              "accelerator": "mlx",
+              "quant": "8bit",
+              "engine": "mlx-swift",
+              "compute_slot": {"type": "gpu", "device_id": 0},
+              "footprint": {"unified_mb": 100},
+              "disk_mb": 1,
+              "files": [{"path": "config.json", "size": 2, "sha256": "aa", "url": "https://example.com/config.json"}],
+              "mtp_files": [{"path": "mtp/model.safetensors", "size": 3, "sha256": "bb", "url": "https://example.com/mtp.safetensors"}]
+            }]
+          }]
+        }"#;
+        let mtp_reg = ModelRegistry::from_json_str(mtp_manifest).unwrap();
+        mtp_reg.validate().unwrap();
+        let (_, variant) = mtp_reg.resolve_variant("m1", "darwin-arm64", Some("8bit")).unwrap();
+        assert!(variant.effective_revision().starts_with("rev-"));
+
+        let root = std::env::temp_dir().join("acpm-reg-mtp-install-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let vdir = ModelRegistry::variant_dir(&root, "m1", variant);
+        std::fs::create_dir_all(vdir.join("mtp")).unwrap();
+        std::fs::write(vdir.join("config.json"), b"{}").unwrap();
+        assert!(!mtp_reg.is_variant_installed(&root, "m1", variant));
+        std::fs::write(vdir.join("mtp/model.safetensors"), b"mtp").unwrap();
+        assert!(mtp_reg.is_variant_installed(&root, "m1", variant));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

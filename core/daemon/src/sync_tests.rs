@@ -126,6 +126,7 @@ fn setup_harness() -> TestHarness {
     let voices = VoiceStore::open(&paths.voices_dir).unwrap();
     let batches = BatchManager::new(supervisor.clone(), voices.clone());
     let downloads = DownloadManager::new(supervisor.clone());
+    let model_updates = crate::model_updates::ModelUpdateManager::new(supervisor.clone());
 
     let state = AppState {
         token: token.clone(),
@@ -134,6 +135,7 @@ fn setup_harness() -> TestHarness {
         voices,
         batches,
         downloads,
+        model_updates,
         http_base_url: "http://127.0.0.1:18790".to_string(),
         mdns_hostname: Some("acpm.local".to_string()),
         mdns_base_url: Some("http://acpm.local:18790".to_string()),

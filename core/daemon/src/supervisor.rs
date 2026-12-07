@@ -1,26 +1,33 @@
 use crate::config::{DaemonFileConfig, ModelOverrideConfig};
 use crate::diagnostics::DiagnosticsStore;
+use crate::model_updates::{
+    evaluate_variant_update, resolve_effective_registry_url, validate_registry_url,
+};
 use crate::pipelines::{asr, chat, tts, video, PipelineEnv};
 use crate::runtimes::RuntimeRegistry;
 use crate::scheduler::ExecutionScheduler;
-use crate::weight_store::{inspect_model_installation, scan_local_models};
+use crate::weight_store::{
+    inspect_model_installation, read_installed_ledger, resolve_installed_model, scan_local_models,
+};
 use crate::worker_pool::WorkerPool;
 use acpm_pal::{HostProfile, RuntimePaths, SystemTelemetry};
 use acpm_protocol::{
     ApiError, AsrStreamChunkRequest, AsrStreamChunkResponse, AsrStreamCloseRequest,
     AsrStreamFinishRequest, AsrStreamFinishResponse, AsrStreamResetRequest, AsrStreamStartRequest,
-    AsrStreamStartResponse, AsrStreamStatusResponse, BudgetTier, ChatCompletionRequest,
-    ChatCompletionResponse, ChatPrefillRequest, ChatPrefillResponse, DiagnosticFailure, ErrorCode, FailureStage, ModelConfigOverrideSummary,
-    ModelDownloadState, ModelScanRequest, ModelScanResponse, ModelStatusInfo, PinPolicy, Priority,
-    ResourceBudget, ResourceVector, RuntimeStatusInfo, ShotDetectionRequest, ShotDetectionResponse,
-    SpeechBatchState, SpeechRequest, SystemConfigResponse, SystemStatusResponse,
-    TranscriptionRequest, TranscriptionResponse, UpdateModelConfigRequest,
+    AsrStreamStartResponse, AsrStreamStatusResponse, BudgetTier, Capability, ChatCompletionRequest,
+    ChatCompletionResponse, ChatPrefillRequest, ChatPrefillResponse, CheckModelUpdatesResponse,
+    DiagnosticFailure, ErrorCode, FailureStage, ModelConfigOverrideSummary, ModelDownloadState,
+    ModelInstallSource, ModelScanRequest, ModelScanResponse, ModelStatusInfo, ModelUpdateSummary,
+    PinPolicy, Priority, ResourceBudget, ResourceVector, RuntimeStatusInfo, ShotDetectionRequest,
+    ShotDetectionResponse, SpeechBatchState, SpeechRequest, SystemConfigResponse,
+    SystemStatusResponse, TranscriptionRequest, TranscriptionResponse, UpdateModelConfigRequest,
     UpdateRuntimeConfigRequest, UpdateSystemConfigRequest, VadRequest, VadResponse,
     VideoSegmentRequest, VideoSegmentResponse, WorkerState,
 };
 use acpm_registry::{compute_default_budget, ModelRegistry};
 use axum::response::sse::Event;
-use std::collections::BTreeMap;
+use chrono::Utc;
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,6 +85,12 @@ struct SupervisorInner {
     budget_tier: RwLock<BudgetTier>,
     budget_override_mb: RwLock<Option<u64>>,
     download_proxy: RwLock<Option<String>>,
+    registry_url: RwLock<Option<String>>,
+    registry_source: RwLock<String>,
+    auto_check_model_updates: RwLock<bool>,
+    registry_last_checked_at: RwLock<Option<String>>,
+    last_remote_error: RwLock<Option<String>>,
+    cached_model_updates: RwLock<HashMap<String, ModelUpdateSummary>>,
 }
 
 #[derive(Clone)]
@@ -130,7 +143,7 @@ impl RuntimeSupervisor {
             ExecutionScheduler::new(budget, Arc::clone(&telemetry), config.queue_timeout);
 
         let env = Arc::new(PipelineEnv {
-            registry,
+            registry: RwLock::new(Arc::new(registry)),
             profile,
             paths,
             pool,
@@ -149,6 +162,12 @@ impl RuntimeSupervisor {
                 budget_tier: RwLock::new(config.budget_tier),
                 budget_override_mb: RwLock::new(config.budget_override_mb),
                 download_proxy: RwLock::new(config.download_proxy),
+                registry_url: RwLock::new(None),
+                registry_source: RwLock::new("embedded".to_string()),
+                auto_check_model_updates: RwLock::new(true),
+                registry_last_checked_at: RwLock::new(None),
+                last_remote_error: RwLock::new(None),
+                cached_model_updates: RwLock::new(HashMap::new()),
             }),
         }
     }
@@ -175,8 +194,163 @@ impl RuntimeSupervisor {
         Ok(trimmed.to_string())
     }
 
-    pub fn registry(&self) -> &ModelRegistry {
-        &self.inner.env.registry
+    pub fn registry(&self) -> Arc<ModelRegistry> {
+        self.inner.env.registry()
+    }
+
+    pub fn configure_registry_updates(
+        &self,
+        registry_url: Option<String>,
+        registry_source: &str,
+        auto_check_model_updates: bool,
+    ) {
+        *self.inner.registry_url.write().unwrap() = registry_url;
+        *self.inner.registry_source.write().unwrap() = registry_source.to_string();
+        *self.inner.auto_check_model_updates.write().unwrap() = auto_check_model_updates;
+    }
+
+    pub fn replace_registry(&self, next: ModelRegistry, source: &str) {
+        self.inner.env.replace_registry(Arc::new(next));
+        *self.inner.registry_source.write().unwrap() = source.to_string();
+    }
+
+    pub fn registry_url(&self) -> Option<String> {
+        self.inner.registry_url.read().unwrap().clone()
+    }
+
+    pub fn registry_source(&self) -> String {
+        self.inner.registry_source.read().unwrap().clone()
+    }
+
+    pub fn auto_check_model_updates(&self) -> bool {
+        *self.inner.auto_check_model_updates.read().unwrap()
+    }
+
+    pub fn model_overrides_snapshot(&self) -> BTreeMap<String, ModelOverrideConfig> {
+        self.inner.env.model_overrides.read().unwrap().clone()
+    }
+
+    pub fn clear_model_path_override(&self, model_id: &str) -> Result<(), String> {
+        {
+            let mut guard = self.inner.env.model_overrides.write().unwrap();
+            if let Some(ov) = guard.get_mut(model_id) {
+                ov.path = PathBuf::new();
+                ov.mtp_path = None;
+            }
+        }
+        self.persist_config_file()
+    }
+
+    pub async fn drain_and_unload_for_update(&self, model_id: &str) -> bool {
+        self.inner
+            .env
+            .pool
+            .drain_and_stop_worker(model_id, Duration::from_secs(15))
+            .await
+    }
+
+    fn compute_all_update_summaries(&self) -> Vec<ModelUpdateSummary> {
+        let registry = self.registry();
+        let overrides = self.model_overrides_snapshot();
+        let platform = &self.inner.env.profile.platform;
+        let models_dir = &self.inner.env.paths.models_dir;
+        let default_idle = self.inner.env.default_idle_timeout_override;
+        let cur_ver = env!("CARGO_PKG_VERSION");
+        let mut summaries = Vec::new();
+        for entry in registry.models() {
+            if entry.capability == Capability::Diarization {
+                continue;
+            }
+            let Ok((resolved, installed)) = inspect_model_installation(
+                &registry,
+                platform,
+                models_dir,
+                &overrides,
+                &entry.id,
+                None,
+                default_idle,
+            ) else {
+                continue;
+            };
+            let ledger = if installed && resolved.install_source == ModelInstallSource::Managed {
+                read_installed_ledger(&resolved.model_dir)
+            } else {
+                None
+            };
+            summaries.push(evaluate_variant_update(
+                entry,
+                &resolved.variant,
+                &resolved,
+                installed,
+                ledger.as_ref(),
+                cur_ver,
+            ));
+        }
+        summaries
+    }
+
+    pub fn record_model_updates_check(
+        &self,
+        remote_refreshed: bool,
+        remote_error: Option<String>,
+    ) -> CheckModelUpdatesResponse {
+        let checked_at = Utc::now().to_rfc3339();
+        let summaries = self.compute_all_update_summaries();
+        let mut cache_map = HashMap::new();
+        let mut updated_ids = Vec::new();
+        for s in &summaries {
+            if s.update_available {
+                updated_ids.push(s.model_id.clone());
+            }
+            cache_map.insert(s.model_id.clone(), s.clone());
+        }
+        *self.inner.cached_model_updates.write().unwrap() = cache_map;
+        *self.inner.registry_last_checked_at.write().unwrap() = Some(checked_at.clone());
+        *self.inner.last_remote_error.write().unwrap() = remote_error.clone();
+
+        let updates_available = updated_ids.len();
+        let _ = self.inner.events_tx.send(SystemEvent::ModelUpdatesChecked {
+            checked_at: checked_at.clone(),
+            updates_available,
+            model_ids: updated_ids,
+        });
+
+        CheckModelUpdatesResponse {
+            checked_at,
+            registry_source: self.registry_source(),
+            registry_url: resolve_effective_registry_url(self.registry_url().as_deref()),
+            remote_refreshed,
+            remote_error,
+            updates_available,
+            models: summaries,
+        }
+    }
+
+    pub fn current_model_updates_report(&self) -> CheckModelUpdatesResponse {
+        let summaries = self.compute_all_update_summaries();
+        let mut cache_map = HashMap::new();
+        for s in &summaries {
+            cache_map.insert(s.model_id.clone(), s.clone());
+        }
+        *self.inner.cached_model_updates.write().unwrap() = cache_map;
+        let updates_available = summaries.iter().filter(|m| m.update_available).count();
+        let checked_at = self
+            .inner
+            .registry_last_checked_at
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
+        let remote_error = self.inner.last_remote_error.read().unwrap().clone();
+        CheckModelUpdatesResponse {
+            checked_at,
+            registry_source: self.registry_source(),
+            registry_url: resolve_effective_registry_url(self.registry_url().as_deref()),
+            remote_refreshed: false,
+            remote_error,
+            updates_available,
+            models: summaries,
+        }
     }
 
     pub fn profile(&self) -> &HostProfile {
@@ -256,6 +430,8 @@ impl RuntimeSupervisor {
         cfg.budget_tier = Some(*self.inner.budget_tier.read().unwrap());
         cfg.budget_override_mb = *self.inner.budget_override_mb.read().unwrap();
         cfg.download_proxy = self.inner.download_proxy.read().unwrap().clone();
+        cfg.registry_url = self.inner.registry_url.read().unwrap().clone();
+        cfg.auto_check_model_updates = Some(*self.inner.auto_check_model_updates.read().unwrap());
         cfg.runtime_overrides = self.runtimes().file_overrides_snapshot();
         cfg.sam2_python = None;
         cfg.model_overrides = self.inner.env.model_overrides.read().unwrap().clone();
@@ -280,10 +456,17 @@ impl RuntimeSupervisor {
                 } else {
                     Some(v.path.display().to_string())
                 };
+                let mtp_path = v
+                    .mtp_path
+                    .as_ref()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.display().to_string());
                 (
                     k.clone(),
                     ModelConfigOverrideSummary {
                         path,
+                        mtp_path,
+                        mtp_enabled: v.mtp_enabled,
                         quant: v.quant.clone(),
                         idle_timeout_sec: v.idle_timeout_sec,
                         pin_policy: v.pin_policy,
@@ -304,6 +487,10 @@ impl RuntimeSupervisor {
             mdns_base_url,
             http_base_url,
             download_proxy: self.download_proxy(),
+            registry_url: self.registry_url(),
+            auto_check_model_updates: self.auto_check_model_updates(),
+            registry_last_checked_at: self.inner.registry_last_checked_at.read().unwrap().clone(),
+            registry_source: Some(self.registry_source()),
             model_overrides,
         }
     }
@@ -328,6 +515,19 @@ impl RuntimeSupervisor {
             None
         };
 
+        let validated_registry_url = if req.clear_registry_url {
+            Some(None)
+        } else if let Some(raw) = req.registry_url {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                Some(Some(validate_registry_url(trimmed)?))
+            }
+        } else {
+            None
+        };
+
         let new_tier = {
             let mut tier_guard = self.inner.budget_tier.write().unwrap();
             if let Some(t) = req.budget_tier {
@@ -346,6 +546,12 @@ impl RuntimeSupervisor {
         };
         if let Some(proxy_update) = validated_proxy {
             *self.inner.download_proxy.write().unwrap() = proxy_update;
+        }
+        if let Some(reg_update) = validated_registry_url {
+            *self.inner.registry_url.write().unwrap() = reg_update;
+        }
+        if let Some(auto_check) = req.auto_check_model_updates {
+            *self.inner.auto_check_model_updates.write().unwrap() = auto_check;
         }
 
         let new_budget =
@@ -392,8 +598,9 @@ impl RuntimeSupervisor {
         let overrides = self.inner.env.model_overrides.read().unwrap().clone();
         let home_dir = std::env::var_os("HOME").map(PathBuf::from);
         let bundled = resolve_bundled_models_root();
+        let registry = self.registry();
         let candidates = scan_local_models(
-            &self.inner.env.registry,
+            &registry,
             &self.inner.env.profile.platform,
             &self.inner.env.paths.models_dir,
             &overrides,
@@ -431,13 +638,14 @@ impl RuntimeSupervisor {
         })
     }
 
-    pub fn update_model_config(
+    pub async fn update_model_config(
         &self,
         model_id: &str,
         req: UpdateModelConfigRequest,
         ctx: &RequestContext,
     ) -> Result<ModelStatusInfo, ApiError> {
-        let Some(entry) = self.inner.env.registry.find_model(model_id) else {
+        let registry = self.registry();
+        let Some(entry) = registry.find_model(model_id) else {
             return Err(self.inner.env.pool.record_failure(
                 ctx,
                 Some(model_id),
@@ -501,6 +709,17 @@ impl RuntimeSupervisor {
                     PathBuf::from(trimmed)
                 };
             }
+            if let Some(ref mtp_path_str) = req.mtp_path {
+                let trimmed = mtp_path_str.trim();
+                entry_ov.mtp_path = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                };
+            }
+            if let Some(mtp_enabled) = req.mtp_enabled {
+                entry_ov.mtp_enabled = Some(mtp_enabled);
+            }
         }
 
         if let Err(err) = self.persist_config_file() {
@@ -524,6 +743,29 @@ impl RuntimeSupervisor {
             req.idle_timeout_sec,
         );
 
+        if let Some(active_fp) = self.inner.env.pool.active_worker_fingerprint(model_id) {
+            let overrides_snapshot = self.model_overrides_snapshot();
+            let next_fp = resolve_installed_model(
+                &registry,
+                &self.inner.env.profile.platform,
+                &self.inner.env.paths.models_dir,
+                &overrides_snapshot,
+                model_id,
+                None,
+                self.inner.env.default_idle_timeout_override,
+            )
+            .ok()
+            .map(|r| r.launch_fingerprint());
+            if next_fp.as_ref() != Some(&active_fp) {
+                let _ = self
+                    .inner
+                    .env
+                    .pool
+                    .drain_and_stop_worker(model_id, Duration::from_secs(10))
+                    .await;
+            }
+        }
+
         self.list_models_status()
             .into_iter()
             .find(|m| m.id == model_id)
@@ -546,16 +788,16 @@ impl RuntimeSupervisor {
     pub fn list_models_status(&self) -> Vec<ModelStatusInfo> {
         let overrides = self.inner.env.model_overrides.read().unwrap().clone();
         let live = self.inner.env.pool.live_summaries();
+        let registry = self.registry();
         let platform = &self.inner.env.profile.platform;
+        let cur_ver = env!("CARGO_PKG_VERSION");
 
-        self.inner
-            .env
-            .registry
+        registry
             .models()
             .iter()
             .map(|entry| {
                 let inspected = inspect_model_installation(
-                    &self.inner.env.registry,
+                    &registry,
                     platform,
                     &self.inner.env.paths.models_dir,
                     &overrides,
@@ -587,8 +829,9 @@ impl RuntimeSupervisor {
                             .map(|v| v.effective_runtime_id().to_string())
                     });
 
+                let live_entry = live.get(&entry.id);
                 let (state, memory, variant_id, idle_sec, pin_policy, idle_remaining_sec) =
-                    if let Some(w) = live.get(&entry.id) {
+                    if let Some(w) = live_entry {
                         (
                             w.state,
                             w.memory.clone(),
@@ -623,6 +866,27 @@ impl RuntimeSupervisor {
                     None
                 };
 
+                let (mtp_enabled, mtp_path) = if let Some(w) = live_entry {
+                    (
+                        w.mtp_enabled,
+                        w.mtp_path.as_ref().map(|p| p.display().to_string()),
+                    )
+                } else if installed {
+                    let p = inspected.as_ref().and_then(|(r, _)| r.mtp_dir.as_ref());
+                    (p.is_some(), p.map(|dir| dir.display().to_string()))
+                } else {
+                    (false, None)
+                };
+
+                let update_summary = inspected.as_ref().map(|(r, ok)| {
+                    let ledger = if *ok && r.install_source == ModelInstallSource::Managed {
+                        read_installed_ledger(&r.model_dir)
+                    } else {
+                        None
+                    };
+                    evaluate_variant_update(entry, &r.variant, r, *ok, ledger.as_ref(), cur_ver)
+                });
+
                 ModelStatusInfo {
                     id: entry.id.clone(),
                     capability: entry.capability,
@@ -636,6 +900,35 @@ impl RuntimeSupervisor {
                     idle_remaining_sec,
                     available_quants,
                     model_path,
+                    mtp_path,
+                    mtp_enabled,
+                    install_source: inspected.as_ref().map(|(r, ok)| {
+                        if *ok {
+                            r.install_source
+                        } else {
+                            ModelInstallSource::NotInstalled
+                        }
+                    }),
+                    installed_revision: update_summary
+                        .as_ref()
+                        .and_then(|u| u.installed_revision.clone()),
+                    available_revision: update_summary
+                        .as_ref()
+                        .map(|u| u.available_revision.clone()),
+                    update_available: update_summary
+                        .as_ref()
+                        .map(|u| u.update_available)
+                        .unwrap_or(false),
+                    update_download_bytes: update_summary
+                        .as_ref()
+                        .filter(|u| u.update_available)
+                        .map(|u| u.download_bytes),
+                    update_release_notes: update_summary
+                        .as_ref()
+                        .and_then(|u| u.release_notes.clone()),
+                    update_blocked_reason: update_summary
+                        .as_ref()
+                        .and_then(|u| u.blocked_reason.clone()),
                     memory,
                 }
             })
@@ -715,7 +1008,7 @@ impl RuntimeSupervisor {
         model_id: &str,
         ctx: &RequestContext,
     ) -> Result<ModelStatusInfo, ApiError> {
-        let _ = self.inner.env.registry.find_model(model_id).ok_or_else(|| {
+        let _ = self.registry().find_model(model_id).ok_or_else(|| {
             self.inner.env.pool.record_failure(
                 ctx,
                 Some(model_id),
@@ -988,6 +1281,7 @@ sys.exit(0)
                 quant: Some("8bit".to_string()),
                 idle_timeout_sec: Some(1),
                 pin_policy: None,
+                ..Default::default()
             },
         );
         overrides.insert(
@@ -997,6 +1291,7 @@ sys.exit(0)
                 quant: Some("bf16".to_string()),
                 idle_timeout_sec: Some(10),
                 pin_policy: None,
+                ..Default::default()
             },
         );
 
@@ -1220,6 +1515,7 @@ sys.exit(0)
                 quant: None,
                 idle_timeout_sec: Some(60),
                 pin_policy: None,
+                ..Default::default()
             },
         );
         overrides.insert(
@@ -1229,6 +1525,7 @@ sys.exit(0)
                 quant: Some("8bit".to_string()),
                 idle_timeout_sec: Some(60),
                 pin_policy: None,
+                ..Default::default()
             },
         );
 
@@ -1331,10 +1628,7 @@ sys.exit(0)
             .update_system_config(
                 UpdateSystemConfigRequest {
                     budget_tier: Some(BudgetTier::Eco),
-                    budget_override_mb: None,
-                    clear_budget_override: false,
-                    download_proxy: None,
-                    clear_download_proxy: false,
+                    ..Default::default()
                 },
                 "http://127.0.0.1:18790".to_string(),
                 Some("acpm.local".to_string()),
@@ -1357,9 +1651,11 @@ sys.exit(0)
                     idle_timeout_sec: Some(2400),
                     quant: Some("4bit".to_string()),
                     path: None,
+                    ..Default::default()
                 },
                 &ctx,
             )
+            .await
             .unwrap();
         assert_eq!(model_info.pin_policy, PinPolicy::Pinned);
         assert_eq!(model_info.idle_timeout_sec, 2400);
@@ -1410,6 +1706,7 @@ sys.exit(0)
                 quant: None,
                 idle_timeout_sec: Some(60),
                 pin_policy: None,
+                ..Default::default()
             },
         );
 
@@ -1662,6 +1959,7 @@ sys.exit(0)
                 quant: Some("8bit".to_string()),
                 idle_timeout_sec: Some(1),
                 pin_policy: None,
+                ..Default::default()
             },
         );
         overrides.insert(
@@ -1671,6 +1969,7 @@ sys.exit(0)
                 quant: Some("8bit".to_string()),
                 idle_timeout_sec: Some(1),
                 pin_policy: None,
+                ..Default::default()
             },
         );
 
@@ -1888,6 +2187,177 @@ sys.exit(0)
         let disk_cfg2 = DaemonFileConfig::load_if_exists(&paths.config_json).unwrap();
         assert_eq!(disk_cfg2.download_proxy, None);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn updating_mtp_config_drains_stale_worker_and_relaunches_with_new_args() {
+        let tmp = std::env::temp_dir().join(format!("acpm-sup-mtp-reload-{}", Uuid::new_v4()));
+        let llm_dir = tmp.join("llm-v17");
+        let mtp_dir = tmp.join("mtp-v17");
+        std::fs::create_dir_all(&llm_dir).unwrap();
+        std::fs::create_dir_all(&mtp_dir).unwrap();
+        std::fs::write(llm_dir.join("config.json"), r#"{"quantization":{"bits":8}}"#).unwrap();
+        std::fs::write(llm_dir.join("model.safetensors"), b"llm").unwrap();
+        std::fs::write(mtp_dir.join("config.json"), r#"{"model_type":"qwen3_5"}"#).unwrap();
+        std::fs::write(mtp_dir.join("model.safetensors"), b"mtp").unwrap();
+
+        let args_log = tmp.join("worker_args.log");
+        let mock_bin = tmp.join("mock_worker_args.py");
+        let code = format!(
+            r#"#!/usr/bin/env python3
+import json, os, signal, socket, sys, threading
+
+args = sys.argv[1:]
+with open({args_log:?}, "a") as f:
+    f.write(" ".join(args) + "\n")
+
+def arg_val(flag, default=""):
+    if flag in args:
+        idx = args.index(flag)
+        if idx + 1 < len(args):
+            return args[idx + 1]
+    return default
+
+ipc_path = arg_val("--ipc-path")
+stop_event = threading.Event()
+
+def emit(obj):
+    sys.stdout.write("ACPM_FRAME\t" + json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+emit({{"type": "state", "state": "STARTING", "ts_ms": 1}})
+emit({{"type": "state", "state": "LOADING", "ts_ms": 2}})
+if os.path.exists(ipc_path):
+    os.remove(ipc_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(ipc_path)
+srv.listen(8)
+srv.settimeout(0.2)
+emit({{"type": "state", "state": "WARM", "ts_ms": 3, "model_load_ms": 5.0, "memory": {{"unified_mb": 2048}}}})
+
+def stdin_loop():
+    for line in sys.stdin:
+        if "shutdown" in line:
+            stop_event.set()
+            break
+    stop_event.set()
+
+signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+threading.Thread(target=stdin_loop, daemon=True).start()
+
+while not stop_event.is_set():
+    try:
+        conn, _ = srv.accept()
+        conn.close()
+    except socket.timeout:
+        pass
+    except OSError:
+        break
+
+emit({{"type": "state", "state": "UNLOADING", "ts_ms": 4}})
+"#,
+            args_log = args_log.display().to_string()
+        );
+        std::fs::write(&mock_bin, code).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755));
+        }
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "yanmo-correct-4b-cot".to_string(),
+            ModelOverrideConfig {
+                path: llm_dir,
+                mtp_path: Some(mtp_dir.clone()),
+                mtp_enabled: Some(true),
+                quant: Some("8bit".to_string()),
+                ..Default::default()
+            },
+        );
+        let mut rt_overrides = BTreeMap::new();
+        rt_overrides.insert("mlx-swift".to_string(), mock_bin);
+
+        let paths = RuntimePaths::from_data_dir(&tmp);
+        let diagnostics = Arc::new(DiagnosticsStore::open(&paths.diagnostics_db));
+        let supervisor = RuntimeSupervisor::new(
+            ModelRegistry::embedded_default().unwrap(),
+            MockTelemetry::mac_16gb().host_profile().unwrap(),
+            paths,
+            Arc::new(MockTelemetry::mac_16gb()),
+            diagnostics,
+            SupervisorConfig {
+                runtime_cli_overrides: rt_overrides,
+                runtime_file_overrides: BTreeMap::new(),
+                worker_sam2_script: None,
+                model_overrides: overrides,
+                budget_tier: BudgetTier::Balanced,
+                budget_override_mb: Some(13000),
+                download_proxy: None,
+                default_idle_timeout_override: None,
+                queue_timeout: Duration::from_secs(10),
+                startup_timeout: Duration::from_secs(10),
+            },
+        );
+
+        let ctx = RequestContext {
+            request_id: "mtp-reload-1".to_string(),
+            caller: "test".to_string(),
+            priority: Priority::Interactive,
+        };
+
+        let s1 = supervisor.load_model("yanmo-correct-4b-cot", None, &ctx).await.unwrap();
+        assert!(s1.mtp_enabled);
+        assert_eq!(s1.mtp_path.as_deref(), Some(mtp_dir.to_string_lossy().as_ref()));
+
+        // Toggle mtp_enabled=false -> old warm worker must drain & unload immediately.
+        let s2 = supervisor
+            .update_model_config(
+                "yanmo-correct-4b-cot",
+                UpdateModelConfigRequest {
+                    mtp_enabled: Some(false),
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(s2.state, WorkerState::Stopped);
+        assert!(!s2.mtp_enabled);
+
+        let s3 = supervisor.load_model("yanmo-correct-4b-cot", None, &ctx).await.unwrap();
+        assert!(!s3.mtp_enabled);
+
+        // Toggle mtp_enabled=true -> reloads again with --mtp-dir.
+        let s4 = supervisor
+            .update_model_config(
+                "yanmo-correct-4b-cot",
+                UpdateModelConfigRequest {
+                    mtp_enabled: Some(true),
+                    ..Default::default()
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(s4.state, WorkerState::Stopped);
+
+        let s5 = supervisor.load_model("yanmo-correct-4b-cot", None, &ctx).await.unwrap();
+        assert!(s5.mtp_enabled);
+
+        let lines: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("--mtp-dir"));
+        assert!(!lines[1].contains("--mtp-dir"));
+        assert!(lines[2].contains("--mtp-dir"));
+
+        supervisor.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -613,4 +613,60 @@ struct AcpmClientTests {
         #expect(seg.maskWidth == 960)
         #expect(seg.jobs.first?.frameCount == 24)
     }
+
+    @Test func decodesModelUpdateAndMtpFieldsWithLegacyFallback() throws {
+        // Legacy JSON missing new optional fields must still decode safely.
+        let legacyJSON = Data("""
+        {
+          "id": "yanmo-correct-4b-cot",
+          "capability": "llm",
+          "display_name": "Yanmo 4B CoT",
+          "installed": true,
+          "state": "WARM",
+          "pin_policy": "auto",
+          "idle_timeout_sec": 1200,
+          "memory": {"unified_mb": 4200}
+        }
+        """.utf8)
+        let legacyModel = try JSONDecoder().decode(ModelStatusInfo.self, from: legacyJSON)
+        #expect(legacyModel.mtpEnabled == false)
+        #expect(legacyModel.updateAvailable == false)
+        #expect(legacyModel.installSource == nil)
+
+        // Full CheckModelUpdatesResponse roundtrip and SSE model_updates_checked parsing.
+        let report = CheckModelUpdatesResponse(
+            checkedAt: "2026-12-07T12:00:00Z",
+            registrySource: "remote_cached",
+            registryUrl: "https://example.com/registry.json",
+            remoteRefreshed: true,
+            updatesAvailable: 1,
+            models: [
+                ModelUpdateSummary(
+                    modelId: "yanmo-correct-4b-cot",
+                    variantId: "darwin-arm64-mlx-8bit",
+                    installSource: .managed,
+                    installedRevision: "v14",
+                    availableRevision: "v17",
+                    updateAvailable: true,
+                    downloadBytes: 1_048_576,
+                    totalBytes: 4_096_000,
+                    changedFiles: 1,
+                    reusedFiles: 5,
+                    releaseNotes: "v17 MTP"
+                )
+            ]
+        )
+        let encoded = try JSONEncoder().encode(report)
+        let decoded = try JSONDecoder().decode(CheckModelUpdatesResponse.self, from: encoded)
+        #expect(decoded == report)
+
+        let sseLine = #"data: {"event":"model_updates_checked","checked_at":"2026-12-07T12:00:00Z","updates_available":1,"model_ids":["yanmo-correct-4b-cot"]}"#
+        if case .modelUpdatesChecked(let ts, let count, let ids) = AcpmClient.parseSystemEventSSELine(sseLine) {
+            #expect(ts == "2026-12-07T12:00:00Z")
+            #expect(count == 1)
+            #expect(ids == ["yanmo-correct-4b-cot"])
+        } else {
+            Issue.record("Expected modelUpdatesChecked SSE event")
+        }
+    }
 }

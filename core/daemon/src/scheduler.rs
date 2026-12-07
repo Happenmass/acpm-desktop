@@ -331,7 +331,8 @@ impl ExecutionScheduler {
             .await?;
 
             loop {
-                match pool.try_lease_warm(&resolved.entry.id, mark_running) {
+                let expected_fp = resolved.launch_fingerprint();
+                match pool.try_lease_warm(&resolved.entry.id, &expected_fp, mark_running) {
                     WarmLookup::Leased(mut lease) => {
                         if observed_load_ms > 0.0 {
                             lease.model_load_ms = observed_load_ms;
@@ -432,7 +433,8 @@ impl ExecutionScheduler {
             })?;
             queue_ms += slot_waited_ms;
 
-            match pool.try_lease_warm(&resolved.entry.id, mark_running) {
+            let expected_fp = resolved.launch_fingerprint();
+            match pool.try_lease_warm(&resolved.entry.id, &expected_fp, mark_running) {
                 WarmLookup::Leased(mut lease) => {
                     if observed_load_ms > 0.0 {
                         lease.model_load_ms = observed_load_ms;
@@ -446,7 +448,8 @@ impl ExecutionScheduler {
                 WarmLookup::NotLoaded
                 | WarmLookup::WaitStartup(_)
                 | WarmLookup::WaitTransition
-                | WarmLookup::NeedsStopDead => {
+                | WarmLookup::NeedsStopDead
+                | WarmLookup::StaleNeedsReload => {
                     // Worker was evicted or died before we acquired the slot; drop slot immediately
                     // so higher-priority work can proceed while we reload/wait.
                     drop(permit);
@@ -501,7 +504,8 @@ impl ExecutionScheduler {
             })?;
             queue_ms += waited_ms;
 
-            match pool.try_lease_warm(&resolved.entry.id, mark_running) {
+            let expected_fp = resolved.launch_fingerprint();
+            match pool.try_lease_warm(&resolved.entry.id, &expected_fp, mark_running) {
                 WarmLookup::Leased(lease) => {
                     return Ok(Some(ExecutionLease {
                         worker: lease,
@@ -511,6 +515,16 @@ impl ExecutionScheduler {
                 }
                 WarmLookup::NotLoaded | WarmLookup::NeedsStopDead => {
                     drop(permit);
+                    return Ok(None);
+                }
+                WarmLookup::StaleNeedsReload => {
+                    drop(permit);
+                    if !pool.stop_worker_if_idle(&resolved.entry.id).await {
+                        Self::await_state_transition(
+                            pool, resolved, ctx, operation, started, deadline, &mut queue_ms,
+                        )
+                        .await?;
+                    }
                     return Ok(None);
                 }
                 WarmLookup::WaitStartup(mut rx) => {
@@ -575,7 +589,8 @@ impl ExecutionScheduler {
         observed_load_ms: &mut f64,
     ) -> Result<(), ApiError> {
         loop {
-            match pool.try_lease_warm(&resolved.entry.id, false) {
+            let expected_fp = resolved.launch_fingerprint();
+            match pool.try_lease_warm(&resolved.entry.id, &expected_fp, false) {
                 WarmLookup::Leased(_) => return Ok(()),
                 WarmLookup::WaitStartup(rx) => {
                     if Self::await_startup_rx(pool, resolved, ctx, operation, started, deadline, rx, queue_ms)
@@ -592,6 +607,13 @@ impl ExecutionScheduler {
                 }
                 WarmLookup::NeedsStopDead => {
                     pool.stop_and_remove_worker(&resolved.entry.id).await;
+                    continue;
+                }
+                WarmLookup::StaleNeedsReload => {
+                    if !pool.stop_worker_if_idle(&resolved.entry.id).await {
+                        Self::await_state_transition(pool, resolved, ctx, operation, started, deadline, queue_ms)
+                            .await?;
+                    }
                     continue;
                 }
                 WarmLookup::NotLoaded => {}
@@ -630,6 +652,12 @@ impl ExecutionScheduler {
                 }
                 ReserveOutcome::NeedsStopDead => {
                     pool.stop_and_remove_worker(&resolved.entry.id).await;
+                }
+                ReserveOutcome::StaleNeedsReload => {
+                    if !pool.stop_worker_if_idle(&resolved.entry.id).await {
+                        Self::await_state_transition(pool, resolved, ctx, operation, started, deadline, queue_ms)
+                            .await?;
+                    }
                 }
                 ReserveOutcome::Admitted(reservation) => {
                     let spawn_start = Instant::now();
@@ -941,6 +969,7 @@ srv.close()
                 quant: Some("8bit".to_string()),
                 idle_timeout_sec: None,
                 pin_policy: Some(PinPolicy::Auto),
+                ..Default::default()
             },
         );
         let resolved = Arc::new(
@@ -1094,6 +1123,7 @@ srv.close()
                 quant: Some("8bit".to_string()),
                 idle_timeout_sec: None,
                 pin_policy: Some(PinPolicy::Auto),
+                ..Default::default()
             },
         );
         overrides.insert(
@@ -1103,6 +1133,7 @@ srv.close()
                 quant: Some("bf16".to_string()),
                 idle_timeout_sec: None,
                 pin_policy: Some(PinPolicy::Auto),
+                ..Default::default()
             },
         );
 

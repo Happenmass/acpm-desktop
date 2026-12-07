@@ -866,6 +866,7 @@ sys.exit(0)
                 quant: Some("8bit".to_string()),
                 idle_timeout_sec: Some(60),
                 pin_policy: None,
+                ..Default::default()
             },
         );
         overrides.insert(
@@ -875,6 +876,7 @@ sys.exit(0)
                 quant: Some("8bit".to_string()),
                 idle_timeout_sec: Some(60),
                 pin_policy: None,
+                ..Default::default()
             },
         );
         let paths = RuntimePaths::from_data_dir(tmp);

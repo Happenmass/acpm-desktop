@@ -118,6 +118,8 @@ public struct WorkerCLIOptions: Sendable, Equatable {
     public let mode: WorkerMode
     public let modelId: String
     public let modelDir: String?
+    public let mtpDir: String?
+    public let mtpBlockSize: Int
     public let ipcPath: String?
     public let authTokenEnv: String
     public let explicitToken: String?
@@ -144,6 +146,8 @@ public struct WorkerCLIOptions: Sendable, Equatable {
         var mode: WorkerMode = .llm
         var modelId = ""
         var modelDir: String?
+        var mtpDir: String?
+        var mtpBlockSize = 2
         var ipcPath: String?
         var authTokenEnv = "ACPM_WORKER_TOKEN"
         var explicitToken: String?
@@ -187,6 +191,16 @@ public struct WorkerCLIOptions: Sendable, Equatable {
                 idx += 1
                 guard idx < arguments.count else { throw WorkerConfigError.invalidArgument("--model-dir") }
                 modelDir = arguments[idx]
+            case "--mtp-dir":
+                idx += 1
+                guard idx < arguments.count else { throw WorkerConfigError.invalidArgument("--mtp-dir") }
+                mtpDir = arguments[idx]
+            case "--mtp-block-size":
+                idx += 1
+                guard idx < arguments.count, let val = Int(arguments[idx]), val >= 2 else {
+                    throw WorkerConfigError.invalidArgument("--mtp-block-size")
+                }
+                mtpBlockSize = max(2, val)
             case "--ipc-path":
                 idx += 1
                 guard idx < arguments.count else { throw WorkerConfigError.invalidArgument("--ipc-path") }
@@ -278,6 +292,8 @@ public struct WorkerCLIOptions: Sendable, Equatable {
             mode: mode,
             modelId: modelId,
             modelDir: modelDir,
+            mtpDir: mtpDir,
+            mtpBlockSize: mtpBlockSize,
             ipcPath: ipcPath,
             authTokenEnv: authTokenEnv,
             explicitToken: explicitToken,

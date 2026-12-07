@@ -574,6 +574,37 @@ public final class AcpmClient: Sendable {
         )
     }
 
+    public func getModelUpdates() async throws -> CheckModelUpdatesResponse {
+        try await sendJSON(
+            method: "GET",
+            path: "/v1/models/updates",
+            body: Optional<Int>.none,
+            priority: .normal
+        )
+    }
+
+    public func checkModelUpdates(refreshRemote: Bool = true) async throws -> CheckModelUpdatesResponse {
+        try await sendJSON(
+            method: "POST",
+            path: "/v1/models/check-updates",
+            body: CheckModelUpdatesRequest(refreshRemote: refreshRemote),
+            priority: .normal
+        )
+    }
+
+    public func updateModel(
+        _ modelId: String,
+        quant: String? = nil,
+        switchToManaged: Bool = false
+    ) async throws -> ModelDownloadState {
+        try await sendJSON(
+            method: "POST",
+            path: "/v1/models/\(modelId)/update",
+            body: UpdateModelRequest(quant: quant, switchToManaged: switchToManaged),
+            priority: .normal
+        )
+    }
+
     public func getModelDownload(_ modelId: String) async throws -> ModelDownloadState {
         try await sendJSON(
             method: "GET",

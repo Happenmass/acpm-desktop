@@ -77,6 +77,18 @@ struct ModelsTabView: View {
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
                 Button {
+                    Task { await viewModel.checkModelUpdates(refreshRemote: true, userInitiated: true) }
+                } label: {
+                    if viewModel.availableModelUpdateCount > 0 {
+                        Label("检查更新 (\(viewModel.availableModelUpdateCount))", systemImage: "arrow.triangle.2.circlepath")
+                    } else {
+                        Label("检查模型更新", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .disabled(!viewModel.connected || viewModel.isCheckingModelUpdates)
+                .help("拉取远端模型清单并校验本地模型权重版本")
+
+                Button {
                     Task { _ = await viewModel.scanLocalModels(autoBind: true) }
                 } label: {
                     Label("扫描本地模型", systemImage: "magnifyingglass")
@@ -212,6 +224,14 @@ private struct ModelListRow: View {
                     Text(verbatim: compactMetadata)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
+                    if model.mtpEnabled {
+                        Text("MTP")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .foregroundStyle(Color.accentColor)
+                    }
                     if let rem = presentation.idleRemainingSec {
                         Text(verbatim: "· \(HardwareAdvisor.formatIdleCountdown(rem, compact: true)) 后回收")
                             .font(.caption2.monospacedDigit())
@@ -230,6 +250,17 @@ private struct ModelListRow: View {
             .help(model.modelPath.map { RuntimeViewModel.abbreviateHomePath($0) } ?? model.id)
 
             Spacer(minLength: AcpmTheme.Spacing.s)
+
+            if model.updateAvailable,
+               !(downloadState?.status == .queued || downloadState?.status == .downloading || downloadState?.status == .verifying)
+            {
+                Button("更新") {
+                    Task { await viewModel.updateModel(model.id) }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(isPending)
+            }
 
             StatusPill(
                 label: unified.label,
@@ -513,6 +544,110 @@ private struct ModelInspectorView: View {
                     }
                 }
 
+                Section("版本与更新") {
+                    LabeledContent("安装来源") {
+                        Text(localizedInstallSource(model.installSource))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let installedRev = model.installedRevision {
+                        LabeledContent("当前版本") {
+                            Text(installedRev)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if let availRev = model.availableRevision {
+                        LabeledContent("清单版本") {
+                            Text(availRev)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if let notes = model.updateReleaseNotes, !notes.isEmpty {
+                        Text(notes)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let blocked = model.updateBlockedReason {
+                        Text(blocked)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    } else if model.updateAvailable {
+                        if let dlBytes = model.updateDownloadBytes, dlBytes > 0 {
+                            LabeledContent("预计增量") {
+                                Text(HardwareAdvisor.formatBytes(dlBytes))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button("立即更新权重") {
+                            Task { await viewModel.updateModel(model.id) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isPending)
+                    } else if model.installSource == .localOverride {
+                        Text("当前使用本地自定义目录，自动更新不会覆盖此目录。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Button("切换到官方托管版本") {
+                            Task { await viewModel.updateModel(model.id, switchToManaged: true) }
+                        }
+                        .controlSize(.small)
+                        .disabled(isPending)
+                    }
+                }
+
+                if model.capability == "llm" {
+                    let modelOverride = viewModel.config?.modelOverrides[model.id]
+                    let isMtpEnabledPref = modelOverride?.mtpEnabled ?? true
+                    Section("MTP 加速") {
+                        LabeledContent("启用状态") {
+                            StatusPill(
+                                label: model.mtpEnabled ? "已生效" : "未生效",
+                                color: model.mtpEnabled ? .green : .secondary
+                            )
+                        }
+
+                        Toggle(
+                            "启用 MTP 推测解码",
+                            isOn: Binding(
+                                get: { isMtpEnabledPref },
+                                set: { next in
+                                    Task { _ = await viewModel.updateModelMtp(model.id, mtpEnabled: next) }
+                                }
+                            )
+                        )
+                        .disabled(isPending)
+
+                        if let mtpPath = modelOverride?.mtpPath ?? model.mtpPath {
+                            Text(RuntimeViewModel.abbreviateHomePath(mtpPath))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .help(mtpPath)
+                        } else {
+                            Text("未指定 MTP 目录（若主目录下存在 mtp/ 将自动发现）")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        HStack(spacing: AcpmTheme.Spacing.s) {
+                            Button("选择 MTP 目录…") {
+                                pickMtpDirectoryForInspector()
+                            }
+                            .disabled(isPending)
+
+                            if modelOverride?.mtpPath != nil {
+                                Button("清除自定义") {
+                                    Task { _ = await viewModel.updateModelMtp(model.id, mtpPath: "") }
+                                }
+                                .disabled(isPending)
+                            }
+                        }
+                    }
+                }
+
                 if let rt = viewModel.runtime(for: model) {
                     let isRuntimeBusy = viewModel.busyRuntimeIds.contains(rt.id)
                     let isInstalling = rt.setupPhase == .installing
@@ -657,6 +792,27 @@ private struct ModelInspectorView: View {
         panel.message = "选择 \(model.displayName) (\(model.id)) 的本地权重目录"
         if panel.runModal() == .OK, let url = panel.url {
             Task { _ = await viewModel.updateModelPath(model.id, path: url.path) }
+        }
+    }
+
+    private func pickMtpDirectoryForInspector() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.message = "选择 \(model.displayName) (\(model.id)) 的 MTP 草稿模型目录"
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { _ = await viewModel.updateModelMtp(model.id, mtpPath: url.path, mtpEnabled: true) }
+        }
+    }
+
+    private func localizedInstallSource(_ src: ModelInstallSource?) -> String {
+        switch src {
+        case .managed: return "托管下载"
+        case .localOverride: return "本地覆盖"
+        case .bundled: return "随应用内置"
+        case .hfCache: return "HuggingFace 缓存"
+        case .notInstalled, .none: return "未安装"
         }
     }
 

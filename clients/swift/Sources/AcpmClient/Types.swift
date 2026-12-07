@@ -56,6 +56,9 @@ public struct TimingMetrics: Codable, Sendable, Equatable {
     public let decodeMs: Double?
     public let kvCacheHit: Bool?
     public let voiceCacheHit: Bool?
+    public let speculativeProposedTokens: Int?
+    public let speculativeAcceptedTokens: Int?
+    public let speculativePassthroughReason: String?
 
     enum CodingKeys: String, CodingKey {
         case queueMs = "queue_ms"
@@ -64,6 +67,9 @@ public struct TimingMetrics: Codable, Sendable, Equatable {
         case decodeMs = "decode_ms"
         case kvCacheHit = "kv_cache_hit"
         case voiceCacheHit = "voice_cache_hit"
+        case speculativeProposedTokens = "speculative_proposed_tokens"
+        case speculativeAcceptedTokens = "speculative_accepted_tokens"
+        case speculativePassthroughReason = "speculative_passthrough_reason"
     }
 }
 
@@ -1201,6 +1207,14 @@ public struct ResourceVectorDTO: Codable, Sendable, Equatable {
     }
 }
 
+public enum ModelInstallSource: String, Codable, Sendable, Equatable {
+    case managed
+    case localOverride = "local_override"
+    case bundled
+    case hfCache = "hf_cache"
+    case notInstalled = "not_installed"
+}
+
 public struct ModelStatusInfo: Codable, Sendable, Equatable, Identifiable {
     public let id: String
     public let capability: String
@@ -1215,6 +1229,15 @@ public struct ModelStatusInfo: Codable, Sendable, Equatable, Identifiable {
     public let availableQuants: [String]?
     public let modelPath: String?
     public let memory: ResourceVectorDTO
+    public let mtpPath: String?
+    public let mtpEnabled: Bool
+    public let installSource: ModelInstallSource?
+    public let installedRevision: String?
+    public let availableRevision: String?
+    public let updateAvailable: Bool
+    public let updateDownloadBytes: UInt64?
+    public let updateReleaseNotes: String?
+    public let updateBlockedReason: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -1230,6 +1253,15 @@ public struct ModelStatusInfo: Codable, Sendable, Equatable, Identifiable {
         case availableQuants = "available_quants"
         case modelPath = "model_path"
         case memory
+        case mtpPath = "mtp_path"
+        case mtpEnabled = "mtp_enabled"
+        case installSource = "install_source"
+        case installedRevision = "installed_revision"
+        case availableRevision = "available_revision"
+        case updateAvailable = "update_available"
+        case updateDownloadBytes = "update_download_bytes"
+        case updateReleaseNotes = "update_release_notes"
+        case updateBlockedReason = "update_blocked_reason"
     }
 
     public init(
@@ -1245,7 +1277,16 @@ public struct ModelStatusInfo: Codable, Sendable, Equatable, Identifiable {
         idleRemainingSec: UInt64? = nil,
         availableQuants: [String]? = nil,
         modelPath: String? = nil,
-        memory: ResourceVectorDTO
+        memory: ResourceVectorDTO,
+        mtpPath: String? = nil,
+        mtpEnabled: Bool = false,
+        installSource: ModelInstallSource? = nil,
+        installedRevision: String? = nil,
+        availableRevision: String? = nil,
+        updateAvailable: Bool = false,
+        updateDownloadBytes: UInt64? = nil,
+        updateReleaseNotes: String? = nil,
+        updateBlockedReason: String? = nil
     ) {
         self.id = id
         self.capability = capability
@@ -1260,6 +1301,169 @@ public struct ModelStatusInfo: Codable, Sendable, Equatable, Identifiable {
         self.availableQuants = availableQuants
         self.modelPath = modelPath
         self.memory = memory
+        self.mtpPath = mtpPath
+        self.mtpEnabled = mtpEnabled
+        self.installSource = installSource
+        self.installedRevision = installedRevision
+        self.availableRevision = availableRevision
+        self.updateAvailable = updateAvailable
+        self.updateDownloadBytes = updateDownloadBytes
+        self.updateReleaseNotes = updateReleaseNotes
+        self.updateBlockedReason = updateBlockedReason
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        capability = try c.decode(String.self, forKey: .capability)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        selectedVariant = try c.decodeIfPresent(String.self, forKey: .selectedVariant)
+        runtimeId = try c.decodeIfPresent(String.self, forKey: .runtimeId)
+        installed = try c.decode(Bool.self, forKey: .installed)
+        state = try c.decode(String.self, forKey: .state)
+        pinPolicy = try c.decode(String.self, forKey: .pinPolicy)
+        idleTimeoutSec = try c.decode(UInt64.self, forKey: .idleTimeoutSec)
+        idleRemainingSec = try c.decodeIfPresent(UInt64.self, forKey: .idleRemainingSec)
+        availableQuants = try c.decodeIfPresent([String].self, forKey: .availableQuants)
+        modelPath = try c.decodeIfPresent(String.self, forKey: .modelPath)
+        memory = try c.decode(ResourceVectorDTO.self, forKey: .memory)
+        mtpPath = try c.decodeIfPresent(String.self, forKey: .mtpPath)
+        mtpEnabled = try c.decodeIfPresent(Bool.self, forKey: .mtpEnabled) ?? false
+        installSource = try c.decodeIfPresent(ModelInstallSource.self, forKey: .installSource)
+        installedRevision = try c.decodeIfPresent(String.self, forKey: .installedRevision)
+        availableRevision = try c.decodeIfPresent(String.self, forKey: .availableRevision)
+        updateAvailable = try c.decodeIfPresent(Bool.self, forKey: .updateAvailable) ?? false
+        updateDownloadBytes = try c.decodeIfPresent(UInt64.self, forKey: .updateDownloadBytes)
+        updateReleaseNotes = try c.decodeIfPresent(String.self, forKey: .updateReleaseNotes)
+        updateBlockedReason = try c.decodeIfPresent(String.self, forKey: .updateBlockedReason)
+    }
+}
+
+public struct CheckModelUpdatesRequest: Codable, Sendable, Equatable {
+    public let refreshRemote: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case refreshRemote = "refresh_remote"
+    }
+
+    public init(refreshRemote: Bool? = nil) {
+        self.refreshRemote = refreshRemote
+    }
+}
+
+public struct UpdateModelRequest: Codable, Sendable, Equatable {
+    public let quant: String?
+    public let switchToManaged: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case quant
+        case switchToManaged = "switch_to_managed"
+    }
+
+    public init(quant: String? = nil, switchToManaged: Bool = false) {
+        self.quant = quant
+        self.switchToManaged = switchToManaged
+    }
+}
+
+public struct ModelUpdateSummary: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { modelId }
+    public let modelId: String
+    public let variantId: String
+    public let installSource: ModelInstallSource
+    public let installedRevision: String?
+    public let availableRevision: String
+    public let updateAvailable: Bool
+    public let downloadBytes: UInt64
+    public let totalBytes: UInt64
+    public let changedFiles: Int
+    public let reusedFiles: Int
+    public let releaseNotes: String?
+    public let minRuntimeVersion: String?
+    public let blockedReason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case modelId = "model_id"
+        case variantId = "variant_id"
+        case installSource = "install_source"
+        case installedRevision = "installed_revision"
+        case availableRevision = "available_revision"
+        case updateAvailable = "update_available"
+        case downloadBytes = "download_bytes"
+        case totalBytes = "total_bytes"
+        case changedFiles = "changed_files"
+        case reusedFiles = "reused_files"
+        case releaseNotes = "release_notes"
+        case minRuntimeVersion = "min_runtime_version"
+        case blockedReason = "blocked_reason"
+    }
+
+    public init(
+        modelId: String,
+        variantId: String,
+        installSource: ModelInstallSource,
+        installedRevision: String? = nil,
+        availableRevision: String,
+        updateAvailable: Bool,
+        downloadBytes: UInt64,
+        totalBytes: UInt64,
+        changedFiles: Int,
+        reusedFiles: Int,
+        releaseNotes: String? = nil,
+        minRuntimeVersion: String? = nil,
+        blockedReason: String? = nil
+    ) {
+        self.modelId = modelId
+        self.variantId = variantId
+        self.installSource = installSource
+        self.installedRevision = installedRevision
+        self.availableRevision = availableRevision
+        self.updateAvailable = updateAvailable
+        self.downloadBytes = downloadBytes
+        self.totalBytes = totalBytes
+        self.changedFiles = changedFiles
+        self.reusedFiles = reusedFiles
+        self.releaseNotes = releaseNotes
+        self.minRuntimeVersion = minRuntimeVersion
+        self.blockedReason = blockedReason
+    }
+}
+
+public struct CheckModelUpdatesResponse: Codable, Sendable, Equatable {
+    public let checkedAt: String
+    public let registrySource: String
+    public let registryUrl: String?
+    public let remoteRefreshed: Bool
+    public let remoteError: String?
+    public let updatesAvailable: Int
+    public let models: [ModelUpdateSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case checkedAt = "checked_at"
+        case registrySource = "registry_source"
+        case registryUrl = "registry_url"
+        case remoteRefreshed = "remote_refreshed"
+        case remoteError = "remote_error"
+        case updatesAvailable = "updates_available"
+        case models
+    }
+
+    public init(
+        checkedAt: String,
+        registrySource: String,
+        registryUrl: String? = nil,
+        remoteRefreshed: Bool,
+        remoteError: String? = nil,
+        updatesAvailable: Int,
+        models: [ModelUpdateSummary]
+    ) {
+        self.checkedAt = checkedAt
+        self.registrySource = registrySource
+        self.registryUrl = registryUrl
+        self.remoteRefreshed = remoteRefreshed
+        self.remoteError = remoteError
+        self.updatesAvailable = updatesAvailable
+        self.models = models
     }
 }
 
@@ -1341,12 +1545,16 @@ public struct ModelDownloadsListResponse: Codable, Sendable, Equatable {
 
 public struct ModelConfigOverrideSummary: Codable, Sendable, Equatable {
     public let path: String?
+    public let mtpPath: String?
+    public let mtpEnabled: Bool?
     public let quant: String?
     public let idleTimeoutSec: UInt64?
     public let pinPolicy: String?
 
     enum CodingKeys: String, CodingKey {
         case path
+        case mtpPath = "mtp_path"
+        case mtpEnabled = "mtp_enabled"
         case quant
         case idleTimeoutSec = "idle_timeout_sec"
         case pinPolicy = "pin_policy"
@@ -1354,11 +1562,15 @@ public struct ModelConfigOverrideSummary: Codable, Sendable, Equatable {
 
     public init(
         path: String? = nil,
+        mtpPath: String? = nil,
+        mtpEnabled: Bool? = nil,
         quant: String? = nil,
         idleTimeoutSec: UInt64? = nil,
         pinPolicy: String? = nil
     ) {
         self.path = path
+        self.mtpPath = mtpPath
+        self.mtpEnabled = mtpEnabled
         self.quant = quant
         self.idleTimeoutSec = idleTimeoutSec
         self.pinPolicy = pinPolicy
@@ -1378,6 +1590,10 @@ public struct SystemConfigResponse: Codable, Sendable, Equatable {
     public let httpBaseUrl: String
     public let downloadProxy: String?
     public let modelOverrides: [String: ModelConfigOverrideSummary]
+    public let registryUrl: String?
+    public let autoCheckModelUpdates: Bool
+    public let registryLastCheckedAt: String?
+    public let registrySource: String?
 
     enum CodingKeys: String, CodingKey {
         case budgetTier = "budget_tier"
@@ -1392,6 +1608,10 @@ public struct SystemConfigResponse: Codable, Sendable, Equatable {
         case httpBaseUrl = "http_base_url"
         case downloadProxy = "download_proxy"
         case modelOverrides = "model_overrides"
+        case registryUrl = "registry_url"
+        case autoCheckModelUpdates = "auto_check_model_updates"
+        case registryLastCheckedAt = "registry_last_checked_at"
+        case registrySource = "registry_source"
     }
 
     public init(
@@ -1406,7 +1626,11 @@ public struct SystemConfigResponse: Codable, Sendable, Equatable {
         mdnsBaseUrl: String? = nil,
         httpBaseUrl: String,
         downloadProxy: String? = nil,
-        modelOverrides: [String: ModelConfigOverrideSummary] = [:]
+        modelOverrides: [String: ModelConfigOverrideSummary] = [:],
+        registryUrl: String? = nil,
+        autoCheckModelUpdates: Bool = true,
+        registryLastCheckedAt: String? = nil,
+        registrySource: String? = nil
     ) {
         self.budgetTier = budgetTier
         self.budgetOverrideMb = budgetOverrideMb
@@ -1420,6 +1644,10 @@ public struct SystemConfigResponse: Codable, Sendable, Equatable {
         self.httpBaseUrl = httpBaseUrl
         self.downloadProxy = downloadProxy
         self.modelOverrides = modelOverrides
+        self.registryUrl = registryUrl
+        self.autoCheckModelUpdates = autoCheckModelUpdates
+        self.registryLastCheckedAt = registryLastCheckedAt
+        self.registrySource = registrySource
     }
 
     public init(from decoder: Decoder) throws {
@@ -1436,6 +1664,10 @@ public struct SystemConfigResponse: Codable, Sendable, Equatable {
         httpBaseUrl = try c.decode(String.self, forKey: .httpBaseUrl)
         downloadProxy = try c.decodeIfPresent(String.self, forKey: .downloadProxy)
         modelOverrides = try c.decodeIfPresent([String: ModelConfigOverrideSummary].self, forKey: .modelOverrides) ?? [:]
+        registryUrl = try c.decodeIfPresent(String.self, forKey: .registryUrl)
+        autoCheckModelUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckModelUpdates) ?? true
+        registryLastCheckedAt = try c.decodeIfPresent(String.self, forKey: .registryLastCheckedAt)
+        registrySource = try c.decodeIfPresent(String.self, forKey: .registrySource)
     }
 }
 
@@ -1445,6 +1677,9 @@ public struct UpdateSystemConfigRequest: Codable, Sendable, Equatable {
     public let clearBudgetOverride: Bool
     public let downloadProxy: String?
     public let clearDownloadProxy: Bool
+    public let registryUrl: String?
+    public let clearRegistryUrl: Bool
+    public let autoCheckModelUpdates: Bool?
 
     enum CodingKeys: String, CodingKey {
         case budgetTier = "budget_tier"
@@ -1452,6 +1687,9 @@ public struct UpdateSystemConfigRequest: Codable, Sendable, Equatable {
         case clearBudgetOverride = "clear_budget_override"
         case downloadProxy = "download_proxy"
         case clearDownloadProxy = "clear_download_proxy"
+        case registryUrl = "registry_url"
+        case clearRegistryUrl = "clear_registry_url"
+        case autoCheckModelUpdates = "auto_check_model_updates"
     }
 
     public init(
@@ -1459,13 +1697,19 @@ public struct UpdateSystemConfigRequest: Codable, Sendable, Equatable {
         budgetOverrideMb: UInt64? = nil,
         clearBudgetOverride: Bool = false,
         downloadProxy: String? = nil,
-        clearDownloadProxy: Bool = false
+        clearDownloadProxy: Bool = false,
+        registryUrl: String? = nil,
+        clearRegistryUrl: Bool = false,
+        autoCheckModelUpdates: Bool? = nil
     ) {
         self.budgetTier = budgetTier
         self.budgetOverrideMb = budgetOverrideMb
         self.clearBudgetOverride = clearBudgetOverride
         self.downloadProxy = downloadProxy
         self.clearDownloadProxy = clearDownloadProxy
+        self.registryUrl = registryUrl
+        self.clearRegistryUrl = clearRegistryUrl
+        self.autoCheckModelUpdates = autoCheckModelUpdates
     }
 }
 
@@ -1745,24 +1989,32 @@ public struct UpdateModelConfigRequest: Codable, Sendable, Equatable {
     public let idleTimeoutSec: UInt64?
     public let quant: String?
     public let path: String?
+    public let mtpPath: String?
+    public let mtpEnabled: Bool?
 
     enum CodingKeys: String, CodingKey {
         case pinPolicy = "pin_policy"
         case idleTimeoutSec = "idle_timeout_sec"
         case quant
         case path
+        case mtpPath = "mtp_path"
+        case mtpEnabled = "mtp_enabled"
     }
 
     public init(
         pinPolicy: String? = nil,
         idleTimeoutSec: UInt64? = nil,
         quant: String? = nil,
-        path: String? = nil
+        path: String? = nil,
+        mtpPath: String? = nil,
+        mtpEnabled: Bool? = nil
     ) {
         self.pinPolicy = pinPolicy
         self.idleTimeoutSec = idleTimeoutSec
         self.quant = quant
         self.path = path
+        self.mtpPath = mtpPath
+        self.mtpEnabled = mtpEnabled
     }
 }
 
@@ -1784,6 +2036,7 @@ public enum SystemEventEnvelope: Decodable, Sendable, Equatable {
     case batchProgress(SpeechBatchState)
     case downloadProgress(ModelDownloadState)
     case configChanged(budgetTier: String, budget: ResourceVectorDTO)
+    case modelUpdatesChecked(checkedAt: String, updatesAvailable: Int, modelIds: [String])
     case unknown(String)
 
     private struct EventTag: Decodable {
@@ -1826,6 +2079,18 @@ public enum SystemEventEnvelope: Decodable, Sendable, Equatable {
         }
     }
 
+    private struct ModelUpdatesCheckedPayload: Decodable {
+        let checkedAt: String
+        let updatesAvailable: Int
+        let modelIds: [String]
+
+        enum CodingKeys: String, CodingKey {
+            case checkedAt = "checked_at"
+            case updatesAvailable = "updates_available"
+            case modelIds = "model_ids"
+        }
+    }
+
     public init(from decoder: Decoder) throws {
         let tag = try EventTag(from: decoder)
         switch tag.event {
@@ -1844,6 +2109,13 @@ public enum SystemEventEnvelope: Decodable, Sendable, Equatable {
         case "config_changed":
             let p = try ConfigPayload(from: decoder)
             self = .configChanged(budgetTier: p.budgetTier, budget: p.budget)
+        case "model_updates_checked":
+            let p = try ModelUpdatesCheckedPayload(from: decoder)
+            self = .modelUpdatesChecked(
+                checkedAt: p.checkedAt,
+                updatesAvailable: p.updatesAvailable,
+                modelIds: p.modelIds
+            )
         default:
             self = .unknown(tag.event)
         }

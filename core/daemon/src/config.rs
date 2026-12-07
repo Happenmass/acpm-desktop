@@ -8,6 +8,10 @@ use acpm_protocol::{BudgetTier, PinPolicy};
 pub struct ModelOverrideConfig {
     #[serde(default)]
     pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp_enabled: Option<bool>,
     #[serde(default)]
     pub quant: Option<String>,
     #[serde(default)]
@@ -24,6 +28,10 @@ pub struct DaemonFileConfig {
     pub budget_override_mb: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_check_model_updates: Option<bool>,
     #[serde(default)]
     pub runtime_overrides: BTreeMap<String, PathBuf>,
     #[serde(default)]
@@ -156,5 +164,24 @@ mod tests {
         assert!(parse_model_path_arg("broken").is_err());
         assert!(parse_model_path_arg("model:=").is_err());
         assert!(parse_runtime_path_arg("broken").is_err());
+    }
+
+    #[test]
+    fn round_trips_model_override_mtp_path_in_daemon_config() {
+        let mut cfg = DaemonFileConfig::default();
+        cfg.model_overrides.insert(
+            "yanmo-correct-4b-cot".to_string(),
+            ModelOverrideConfig {
+                quant: Some("8bit".to_string()),
+                path: PathBuf::from("/tmp/style-v17-mlx8"),
+                mtp_path: Some(PathBuf::from("/tmp/mtp-v17-bf16")),
+                ..Default::default()
+            },
+        );
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: DaemonFileConfig = serde_json::from_str(&json).unwrap();
+        let entry = parsed.model_overrides.get("yanmo-correct-4b-cot").unwrap();
+        assert_eq!(entry.path, PathBuf::from("/tmp/style-v17-mlx8"));
+        assert_eq!(entry.mtp_path.as_deref(), Some(Path::new("/tmp/mtp-v17-bf16")));
     }
 }

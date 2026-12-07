@@ -5,6 +5,7 @@ mod discovery;
 mod downloader;
 mod identity;
 mod mdns;
+mod model_updates;
 mod multipart;
 mod pipelines;
 mod runtimes;
@@ -25,14 +26,16 @@ use acpm_pal::{default_telemetry, HostProfile, RuntimePaths, SystemTelemetry};
 use acpm_protocol::{
     AddVoiceClipsRequest, AddVoiceClipsResponse, ApiError, ApiErrorEnvelope,
     AsrStreamChunkRequest, AsrStreamCloseRequest, AsrStreamFinishRequest, AsrStreamResetRequest,
-    AsrStreamStartRequest, BudgetTier, ChatCompletionRequest, ChatPrefillRequest, CreateSpeechBatchRequest,
-    CreateVoiceRequest, DiagnosticFailure, ErrorCode, FailureStage, ImportVoiceClipsRequest,
-    ModelDownloadState, ModelScanRequest, ModelStatusInfo, Priority, RuntimesListResponse,
-    ShotDetectionRequest, SpeechBatchState, SpeechRequest, StartDownloadRequest,
-    TranscriptionRequest, UpdateModelConfigRequest, UpdateRuntimeConfigRequest,
-    UpdateSystemConfigRequest, UpdateVoiceClipRequest, UpdateVoiceRequest, VadRequest,
-    VideoSegmentJobInput, VideoSegmentRequest, VoiceImportError, VoiceMatchRequest, VoiceProfile,
+    AsrStreamStartRequest, BudgetTier, ChatCompletionRequest, ChatPrefillRequest,
+    CheckModelUpdatesRequest, CreateSpeechBatchRequest, CreateVoiceRequest, DiagnosticFailure,
+    ErrorCode, FailureStage, ImportVoiceClipsRequest, ModelDownloadState, ModelScanRequest,
+    ModelStatusInfo, Priority, RuntimesListResponse, ShotDetectionRequest, SpeechBatchState,
+    SpeechRequest, StartDownloadRequest, TranscriptionRequest, UpdateModelConfigRequest,
+    UpdateModelRequest, UpdateRuntimeConfigRequest, UpdateSystemConfigRequest,
+    UpdateVoiceClipRequest, UpdateVoiceRequest, VadRequest, VideoSegmentJobInput,
+    VideoSegmentRequest, VoiceImportError, VoiceMatchRequest, VoiceProfile,
 };
+#[cfg(test)]
 use acpm_registry::ModelRegistry;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
@@ -51,6 +54,7 @@ use downloader::DownloadManager;
 use futures_util::stream;
 use identity::HubIdentity;
 use mdns::{build_mdns_instance_name, normalize_mdns_hostname, MdnsAdvertiser, MdnsConfig};
+use model_updates::{load_initial_registry, resolve_effective_registry_url, ModelUpdateManager};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -98,6 +102,12 @@ struct Args {
     #[arg(long)]
     registry: Option<PathBuf>,
 
+    #[arg(long)]
+    registry_url: Option<String>,
+
+    #[arg(long, default_value_t = false)]
+    no_remote_registry: bool,
+
     #[arg(long = "model-path")]
     model_paths: Vec<String>,
 
@@ -137,6 +147,7 @@ pub(crate) struct AppState {
     pub(crate) voices: VoiceStore,
     pub(crate) batches: BatchManager,
     pub(crate) downloads: DownloadManager,
+    pub(crate) model_updates: ModelUpdateManager,
     pub(crate) http_base_url: String,
     pub(crate) mdns_hostname: Option<String>,
     pub(crate) mdns_base_url: Option<String>,
@@ -2220,9 +2231,68 @@ async fn update_model_config_handler(
     Json(payload): Json<UpdateModelConfigRequest>,
 ) -> Response {
     let ctx = extract_request_context(&headers);
-    match state.supervisor.update_model_config(&model_id, payload, &ctx) {
+    match state
+        .supervisor
+        .update_model_config(&model_id, payload, &ctx)
+        .await
+    {
         Ok(info) => (StatusCode::OK, Json(info)).into_response(),
         Err(err) => api_error_into_response(err),
+    }
+}
+
+async fn get_model_updates_handler(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.model_updates.cached_report())
+}
+
+async fn check_model_updates_handler(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Response {
+    let refresh_remote = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        true
+    } else {
+        match serde_json::from_slice::<CheckModelUpdatesRequest>(&body) {
+            Ok(req) => req.refresh_remote.unwrap_or(true),
+            Err(_) => true,
+        }
+    };
+    let report = state.model_updates.check_updates(refresh_remote).await;
+    (StatusCode::OK, Json(report)).into_response()
+}
+
+async fn start_model_update_handler(
+    State(state): State<AppState>,
+    AxumPath(model_id): AxumPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let ctx = extract_request_context(&headers);
+    let (quant, switch_to_managed) = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        (None, false)
+    } else {
+        match serde_json::from_slice::<UpdateModelRequest>(&body) {
+            Ok(req) => (req.quant, req.switch_to_managed),
+            Err(err) => {
+                return api_error_response(
+                    ErrorCode::InvalidRequest,
+                    FailureStage::HttpAdmission,
+                    "INVALID_UPDATE_REQUEST",
+                    format!("Failed parsing model update request: {err}"),
+                    ctx.request_id,
+                );
+            }
+        }
+    };
+    match state.downloads.start_update(
+        &model_id,
+        quant,
+        switch_to_managed,
+        ctx.request_id.clone(),
+        ctx.caller,
+    ) {
+        Ok(st) => (StatusCode::ACCEPTED, Json(st)).into_response(),
+        Err(err) => api_error_into_response(err.into_api_error(&ctx.request_id)),
     }
 }
 
@@ -2375,11 +2445,14 @@ pub(crate) fn build_app(state: AppState) -> Router {
         .route("/v1/models", get(list_models))
         .route("/v1/models/scan", post(scan_models_handler))
         .route("/v1/models/prewarm", post(prewarm_models_handler))
+        .route("/v1/models/updates", get(get_model_updates_handler))
+        .route("/v1/models/check-updates", post(check_model_updates_handler))
         .route("/v1/models/downloads", get(list_downloads_handler))
         .route("/v1/models/:id", delete(delete_model_handler))
         .route("/v1/models/:id/load", post(load_model_handler))
         .route("/v1/models/:id/unload", post(unload_model_handler))
         .route("/v1/models/:id/config", patch(update_model_config_handler))
+        .route("/v1/models/:id/update", post(start_model_update_handler))
         .route(
             "/v1/models/:id/download",
             get(get_download_handler).post(start_download_handler),
@@ -2559,10 +2632,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let telemetry: Arc<dyn SystemTelemetry> = Arc::from(default_telemetry());
     let profile = telemetry.host_profile()?;
 
-    let registry = match args.registry {
-        Some(path) => ModelRegistry::from_file(&path)?,
-        None => ModelRegistry::embedded_default()?,
+    let configured_registry_url = if args.no_remote_registry {
+        Some("disabled".to_string())
+    } else {
+        args.registry_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                file_cfg
+                    .registry_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
     };
+    let allow_remote_cache =
+        resolve_effective_registry_url(configured_registry_url.as_deref()).is_some();
+    let (registry, registry_source) = load_initial_registry(
+        args.registry.as_deref(),
+        &paths.registry_cache_json,
+        allow_remote_cache,
+    )?;
+    let auto_check_model_updates =
+        !args.no_remote_registry && file_cfg.auto_check_model_updates.unwrap_or(true);
     let diagnostics = Arc::new(DiagnosticsStore::open(&paths.diagnostics_db));
 
     let supervisor = RuntimeSupervisor::new(
@@ -2583,6 +2678,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             queue_timeout: Duration::from_secs(30),
             startup_timeout: Duration::from_secs(120),
         },
+    );
+    supervisor.configure_registry_updates(
+        configured_registry_url,
+        registry_source,
+        auto_check_model_updates,
     );
 
     let voices = VoiceStore::open(&paths.voices_dir)?;
@@ -2659,6 +2759,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _guard = DiscoveryGuard::write_atomic(&paths.runtime_json, &discovery)?;
 
     let downloads = DownloadManager::new(supervisor.clone());
+    let model_updates = ModelUpdateManager::new(supervisor.clone());
+    let model_updates_handle = model_updates.start_periodic_task();
     let state = AppState {
         token,
         profile: profile.clone(),
@@ -2666,6 +2768,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         voices,
         batches: batches.clone(),
         downloads: downloads.clone(),
+        model_updates: model_updates.clone(),
         http_base_url: http_base_url.clone(),
         mdns_hostname,
         mdns_base_url: mdns_base_url.clone(),
@@ -2782,6 +2885,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     reaper_handle.abort();
+    model_updates_handle.abort();
     sync_cleanup_handle.abort();
     batches.cancel_all_active();
     downloads.cancel_all_active();
@@ -2866,6 +2970,7 @@ mod tests {
         let voices = VoiceStore::open(&paths.voices_dir).unwrap();
         let batches = BatchManager::new(supervisor.clone(), voices.clone());
         let downloads = DownloadManager::new(supervisor.clone());
+        let model_updates = ModelUpdateManager::new(supervisor.clone());
 
         let app = build_app(AppState {
             token: token.clone(),
@@ -2874,6 +2979,7 @@ mod tests {
             voices,
             batches,
             downloads,
+            model_updates,
             http_base_url: "http://127.0.0.1:18790".to_string(),
             mdns_hostname: Some("acpm.local".to_string()),
             mdns_base_url: Some("http://acpm.local:18790".to_string()),

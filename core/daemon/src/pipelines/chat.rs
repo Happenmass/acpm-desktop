@@ -123,6 +123,19 @@ pub async fn chat_completion(
         .and_then(|t| t.get("kv_cache_hit"))
         .and_then(|v| v.as_bool());
 
+    let speculative_proposed_tokens = worker_timing
+        .and_then(|t| t.get("speculative_proposed_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    let speculative_accepted_tokens = worker_timing
+        .and_then(|t| t.get("speculative_accepted_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    let speculative_passthrough_reason = worker_timing
+        .and_then(|t| t.get("speculative_passthrough_reason"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+
     let finish_reason = raw_val
         .get("choices")
         .and_then(|c| c.get(0))
@@ -161,6 +174,9 @@ pub async fn chat_completion(
             decode_ms,
             kv_cache_hit,
             voice_cache_hit: None,
+            speculative_proposed_tokens,
+            speculative_accepted_tokens,
+            speculative_passthrough_reason,
         }),
     })
 }
@@ -333,6 +349,18 @@ pub async fn chat_completion_stream(
                                     .unwrap_or(0.0),
                                 kv_cache_hit: ev.get("kv_cache_hit").and_then(|v| v.as_bool()),
                                 voice_cache_hit: None,
+                                speculative_proposed_tokens: ev
+                                    .get("speculative_proposed_tokens")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|v| v as u32),
+                                speculative_accepted_tokens: ev
+                                    .get("speculative_accepted_tokens")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|v| v as u32),
+                                speculative_passthrough_reason: ev
+                                    .get("speculative_passthrough_reason")
+                                    .and_then(|v| v.as_str())
+                                    .map(ToString::to_string),
                             });
                             break;
                         }

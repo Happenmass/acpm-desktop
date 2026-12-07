@@ -33,6 +33,38 @@ struct WorkerProtocolTests {
         #expect(opts.probe)
     }
 
+    @Test func cliOptionsParsesMtpArgumentsAndValidatesBlockSize() throws {
+        let defaultOpts = try WorkerCLIOptions.parse(arguments: [
+            "acpm-worker-mlx",
+            "--mode", "llm",
+            "--model-id", "yanmo-correct-4b-cot",
+            "--model-dir", "/tmp/llm",
+        ])
+        #expect(defaultOpts.mtpDir == nil)
+        #expect(defaultOpts.mtpBlockSize == 2)
+
+        let mtpOpts = try WorkerCLIOptions.parse(arguments: [
+            "acpm-worker-mlx",
+            "--mode", "llm",
+            "--model-id", "yanmo-correct-4b-cot",
+            "--model-dir", "/tmp/llm",
+            "--mtp-dir", "/tmp/mtp",
+            "--mtp-block-size", "3",
+        ])
+        #expect(mtpOpts.mtpDir == "/tmp/mtp")
+        #expect(mtpOpts.mtpBlockSize == 3)
+
+        #expect(throws: (any Error).self) {
+            _ = try WorkerCLIOptions.parse(arguments: [
+                "acpm-worker-mlx",
+                "--mode", "llm",
+                "--model-id", "yanmo-correct-4b-cot",
+                "--model-dir", "/tmp/llm",
+                "--mtp-block-size", "1",
+            ])
+        }
+    }
+
     @Test func voicePromptCacheKeyDeterministic() {
         let a = VoicePromptCacheKey(
             modelId: "qwen3-tts-1.7b",

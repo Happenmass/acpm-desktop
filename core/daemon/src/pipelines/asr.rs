@@ -101,6 +101,7 @@ pub async fn vad(
         decode_ms,
         kv_cache_hit: None,
         voice_cache_hit: None,
+        ..Default::default()
     });
     Ok(parsed)
 }
@@ -167,6 +168,7 @@ async fn transcribe_single_file(
         decode_ms,
         kv_cache_hit: None,
         voice_cache_hit: None,
+        ..Default::default()
     });
     Ok(parsed)
 }
@@ -357,6 +359,7 @@ pub async fn transcribe(
                         decode_ms: total_decode_ms,
                         kv_cache_hit: None,
                         voice_cache_hit: None,
+                        ..Default::default()
                     }),
                 });
             }

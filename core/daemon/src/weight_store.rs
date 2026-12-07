@@ -1,16 +1,130 @@
 use crate::config::ModelOverrideConfig;
-use acpm_protocol::{Capability, ModelEntry, ModelScanCandidate, ModelVariant, PinPolicy, WeightSpec};
+use acpm_protocol::{
+    Capability, ModelEntry, ModelInstallSource, ModelScanCandidate, ModelVariant, PinPolicy,
+    ResourceVector, WeightSpec,
+};
 use acpm_registry::{ModelRegistry, RegistryError};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InstalledFileRecord {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct InstalledLedger {
+    pub model_id: String,
+    pub variant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    pub completed_at: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_records: Vec<InstalledFileRecord>,
+}
+
+pub fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+pub fn read_installed_ledger(variant_dir: &Path) -> Option<InstalledLedger> {
+    let raw = std::fs::read_to_string(variant_dir.join(".complete.json")).ok()?;
+    serde_json::from_str::<InstalledLedger>(&raw).ok()
+}
+
+pub fn write_installed_ledger(variant_dir: &Path, ledger: &InstalledLedger) -> std::io::Result<()> {
+    let target = variant_dir.join(".complete.json");
+    let tmp = variant_dir.join(format!(".complete.json.tmp.{}", Uuid::new_v4()));
+    let bytes = serde_json::to_vec_pretty(ledger)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, &target)?;
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct ResolvedModel {
     pub entry: ModelEntry,
     pub variant: ModelVariant,
     pub model_dir: PathBuf,
+    pub mtp_dir: Option<PathBuf>,
+    pub install_source: ModelInstallSource,
+    pub installed_revision: Option<String>,
     pub idle_timeout_sec: u64,
     pub pin_policy: PinPolicy,
+}
+
+impl ResolvedModel {
+    pub fn effective_footprint(&self) -> ResourceVector {
+        let mut fp = self.variant.footprint.clone();
+        if self.mtp_dir.is_some() {
+            let extra = self.variant.mtp_footprint_mb.unwrap_or(650);
+            if fp.unified_mb > 0 {
+                fp.unified_mb = fp.unified_mb.saturating_add(extra);
+            } else if let Some(vram) = fp.gpu_vram_mb.get_mut(&0) {
+                *vram = vram.saturating_add(extra);
+            }
+        }
+        fp
+    }
+
+    pub fn launch_fingerprint(&self) -> crate::worker_pool::WorkerLaunchFingerprint {
+        crate::worker_pool::WorkerLaunchFingerprint {
+            variant_id: self.variant.variant_id.clone(),
+            model_dir: self.model_dir.clone(),
+            mtp_dir: self.mtp_dir.clone(),
+            installed_revision: self.installed_revision.clone(),
+        }
+    }
+}
+
+fn is_valid_mtp_dir(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("config.json").is_file() && dir_has_safetensors(dir)
+}
+
+fn resolve_mtp_dir(
+    capability: Capability,
+    model_dir: &Path,
+    override_cfg: Option<&ModelOverrideConfig>,
+) -> Option<PathBuf> {
+    if capability != Capability::Llm {
+        return None;
+    }
+    if override_cfg.and_then(|ov| ov.mtp_enabled) == Some(false) {
+        return None;
+    }
+    if let Some(explicit) = override_cfg.and_then(|ov| ov.mtp_path.as_ref()) {
+        if !explicit.as_os_str().is_empty() && is_valid_mtp_dir(explicit) {
+            return Some(explicit.clone());
+        }
+    }
+    let nested = model_dir.join("mtp");
+    if is_valid_mtp_dir(&nested) {
+        return Some(nested);
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,31 +485,31 @@ fn check_variant_without_override(
     hf_hub_dir: Option<&Path>,
     entry: &ModelEntry,
     variant: &ModelVariant,
-) -> (PathBuf, bool) {
+) -> (PathBuf, bool, ModelInstallSource) {
     let dir = ModelRegistry::variant_dir(models_dir, &entry.id, variant);
     if entry.capability == Capability::Diarization {
-        return (dir, false);
+        return (dir, false, ModelInstallSource::NotInstalled);
     }
 
     let ready = registry.is_variant_installed(models_dir, &entry.id, variant)
         || is_dir_ready_for_variant(variant, &dir);
     if ready {
-        return (dir, true);
+        return (dir, true, ModelInstallSource::Managed);
     }
 
     if let Some(bundled) = find_bundled_model_dir(&entry.id) {
         if is_dir_ready_for_variant(variant, &bundled) {
-            return (bundled, true);
+            return (bundled, true, ModelInstallSource::Bundled);
         }
     }
 
     if let Some(hf_dir) = hf_hub_dir {
         if let Some(hf_snap) = find_hf_hub_dir_for_variant(hf_dir, variant) {
-            return (hf_snap, true);
+            return (hf_snap, true, ModelInstallSource::HfCache);
         }
     }
 
-    (dir, false)
+    (dir, false, ModelInstallSource::NotInstalled)
 }
 
 pub fn inspect_model_installation(
@@ -455,37 +569,44 @@ pub fn inspect_model_installation_with_hf_hub(
     };
 
     let mut chosen_variant = initial_variant;
-    let (model_dir, installed) =
+    let (model_dir, installed, install_source) =
         if let Some(ov) = override_cfg.filter(|c| !c.path.as_os_str().is_empty()) {
             let ready = is_dir_ready_for_variant(chosen_variant, &ov.path);
-            (ov.path.clone(), ready)
+            let src = if !ready {
+                ModelInstallSource::NotInstalled
+            } else if ov.path.starts_with(models_dir) {
+                ModelInstallSource::Managed
+            } else {
+                ModelInstallSource::LocalOverride
+            };
+            (ov.path.clone(), ready, src)
         } else {
-            let (primary_dir, primary_ready) =
+            let (primary_dir, primary_ready, primary_src) =
                 check_variant_without_override(registry, models_dir, hf_hub_dir, entry, chosen_variant);
             if !primary_ready
                 && effective_quant_owned.is_none()
                 && entry.capability != Capability::Diarization
             {
-                let mut fallback_hit: Option<(&ModelVariant, PathBuf)> = None;
+                let mut fallback_hit: Option<(&ModelVariant, PathBuf, ModelInstallSource)> = None;
                 for alt in entry.variants.iter().filter(|v| {
                     (v.platform == platform || v.platform == "any")
                         && v.variant_id != chosen_variant.variant_id
                 }) {
-                    let (alt_dir, alt_ready) =
+                    let (alt_dir, alt_ready, alt_src) =
                         check_variant_without_override(registry, models_dir, hf_hub_dir, entry, alt);
                     if alt_ready {
-                        fallback_hit = Some((alt, alt_dir));
+                        fallback_hit = Some((alt, alt_dir, alt_src));
                         break;
                     }
                 }
-                if let Some((alt_variant, alt_dir)) = fallback_hit {
+                if let Some((alt_variant, alt_dir, alt_src)) = fallback_hit {
                     chosen_variant = alt_variant;
-                    (alt_dir, true)
+                    (alt_dir, true, alt_src)
                 } else {
-                    (primary_dir, false)
+                    (primary_dir, false, ModelInstallSource::NotInstalled)
                 }
             } else {
-                (primary_dir, primary_ready)
+                (primary_dir, primary_ready, primary_src)
             }
         };
 
@@ -496,12 +617,27 @@ pub fn inspect_model_installation_with_hf_hub(
     let pin_policy = override_cfg
         .and_then(|ov| ov.pin_policy)
         .unwrap_or(entry.lifecycle.pin_policy);
+    let mtp_dir = if installed {
+        resolve_mtp_dir(entry.capability, &model_dir, override_cfg)
+    } else {
+        None
+    };
+    let installed_revision = if installed && install_source == ModelInstallSource::Managed {
+        read_installed_ledger(&model_dir)
+            .filter(|l| l.variant_id == chosen_variant.variant_id)
+            .and_then(|l| l.revision)
+    } else {
+        None
+    };
 
     Ok((
         ResolvedModel {
             entry: entry.clone(),
             variant: chosen_variant.clone(),
             model_dir,
+            mtp_dir,
+            install_source,
+            installed_revision,
             idle_timeout_sec,
             pin_policy,
         },
@@ -811,6 +947,108 @@ mod tests {
         let sv_cand = find_id("sensevoice-small").expect("sensevoice-small should be scanned");
         assert_eq!(sv_cand.detected_quant.as_deref(), Some("int8"));
         assert_eq!(sv_cand.source_label, "本地 Codex 缓存");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_explicit_and_sibling_mtp_dirs_for_llm_only() {
+        let root = std::env::temp_dir().join(format!("acpm-ws-mtp-{}", Uuid::new_v4()));
+        let models_dir = root.join("managed_models");
+        let llm_dir = root.join("llm-v17");
+        let explicit_mtp = root.join("mtp-explicit");
+        let sibling_mtp = llm_dir.join("mtp");
+        let incomplete_mtp = root.join("mtp-incomplete");
+        for dir in [&models_dir, &llm_dir, &explicit_mtp, &sibling_mtp, &incomplete_mtp] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(llm_dir.join("config.json"), r#"{"quantization":{"bits":8}}"#).unwrap();
+        std::fs::write(llm_dir.join("model.safetensors"), b"llm").unwrap();
+        std::fs::write(explicit_mtp.join("config.json"), r#"{"model_type":"qwen3_5_mtp"}"#).unwrap();
+        std::fs::write(explicit_mtp.join("model.safetensors"), b"mtp1").unwrap();
+        std::fs::write(sibling_mtp.join("config.json"), r#"{"model_type":"qwen3_5_mtp"}"#).unwrap();
+        std::fs::write(sibling_mtp.join("model.safetensors"), b"mtp2").unwrap();
+        std::fs::write(incomplete_mtp.join("config.json"), r#"{"model_type":"qwen3_5_mtp"}"#).unwrap();
+
+        let registry = ModelRegistry::embedded_default().unwrap();
+
+        // 1. Explicit mtp_path override takes precedence over sibling <model_dir>/mtp.
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "yanmo-correct-4b-cot".to_string(),
+            ModelOverrideConfig {
+                quant: Some("8bit".to_string()),
+                path: llm_dir.clone(),
+                mtp_path: Some(explicit_mtp.clone()),
+                ..Default::default()
+            },
+        );
+        let res_explicit = resolve_installed_model(
+            &registry,
+            "darwin-arm64",
+            &models_dir,
+            &overrides,
+            "yanmo-correct-4b-cot",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_explicit.mtp_dir.as_deref(), Some(explicit_mtp.as_path()));
+
+        // 2. Falls back to <model_dir>/mtp when override.mtp_path is None.
+        overrides.get_mut("yanmo-correct-4b-cot").unwrap().mtp_path = None;
+        let res_sibling = resolve_installed_model(
+            &registry,
+            "darwin-arm64",
+            &models_dir,
+            &overrides,
+            "yanmo-correct-4b-cot",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_sibling.mtp_dir.as_deref(), Some(sibling_mtp.as_path()));
+
+        // 3. Ignores incomplete explicit mtp_path and falls back (or returns None if no sibling).
+        let _ = std::fs::remove_dir_all(&sibling_mtp);
+        overrides.get_mut("yanmo-correct-4b-cot").unwrap().mtp_path = Some(incomplete_mtp.clone());
+        let res_incomplete = resolve_installed_model(
+            &registry,
+            "darwin-arm64",
+            &models_dir,
+            &overrides,
+            "yanmo-correct-4b-cot",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_incomplete.mtp_dir, None);
+
+        // 4. Non-LLM model ignores mtp_path even if valid.
+        let asr_dir = root.join("asr-dir");
+        std::fs::create_dir_all(&asr_dir).unwrap();
+        std::fs::write(asr_dir.join("config.json"), r#"{}"#).unwrap();
+        std::fs::write(asr_dir.join("model.safetensors"), b"asr").unwrap();
+        overrides.insert(
+            "qwen3-asr-0.6b".to_string(),
+            ModelOverrideConfig {
+                quant: None,
+                path: asr_dir,
+                mtp_path: Some(explicit_mtp),
+                ..Default::default()
+            },
+        );
+        let res_asr = resolve_installed_model(
+            &registry,
+            "darwin-arm64",
+            &models_dir,
+            &overrides,
+            "qwen3-asr-0.6b",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(res_asr.mtp_dir, None);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -840,4 +840,58 @@ struct AcpmRuntimeTests {
         #expect(vm.modelPresentation(for: stoppedRaw).effectiveState == "STOPPED")
         #expect(vm.statusBarVisualState == .idle)
     }
+
+    @Test @MainActor func tracksAvailableModelUpdatesAndPreservesMtpFieldsAcrossStateEvents() {
+        let vm = RuntimeViewModel()
+        vm.models = [
+            ModelStatusInfo(
+                id: "yanmo-correct-4b-cot",
+                capability: "llm",
+                displayName: "Yanmo 4B CoT",
+                selectedVariant: "darwin-arm64-mlx-8bit",
+                installed: true,
+                state: "STOPPED",
+                pinPolicy: "auto",
+                idleTimeoutSec: 1200,
+                memory: ResourceVectorDTO(unifiedMB: 0),
+                mtpPath: "/tmp/mtp-v17",
+                mtpEnabled: true,
+                installSource: .managed,
+                installedRevision: "v14",
+                availableRevision: "v17",
+                updateAvailable: true,
+                updateDownloadBytes: 2_000_000
+            ),
+            ModelStatusInfo(
+                id: "qwen3-asr-1.7b",
+                capability: "asr",
+                displayName: "Qwen3 ASR",
+                installed: true,
+                state: "STOPPED",
+                pinPolicy: "auto",
+                idleTimeoutSec: 600,
+                memory: ResourceVectorDTO(unifiedMB: 0)
+            ),
+        ]
+        #expect(vm.availableModelUpdateCount == 1)
+
+        vm.applySystemEvent(.modelStateChanged(
+            modelId: "yanmo-correct-4b-cot",
+            state: "WARM",
+            memory: ResourceVectorDTO(unifiedMB: 5130),
+            tsMs: 999
+        ))
+        let updated = vm.models.first { $0.id == "yanmo-correct-4b-cot" }
+        #expect(updated?.mtpEnabled == true)
+        #expect(updated?.mtpPath == "/tmp/mtp-v17")
+        #expect(updated?.updateAvailable == true)
+        #expect(updated?.availableRevision == "v17")
+
+        vm.applySystemEvent(.modelUpdatesChecked(
+            checkedAt: "2026-12-07T12:05:00Z",
+            updatesAvailable: 1,
+            modelIds: ["yanmo-correct-4b-cot"]
+        ))
+        #expect(vm.liveEvents.first?.kind == "模型更新")
+    }
 }

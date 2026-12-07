@@ -117,6 +117,11 @@ public final class RuntimeViewModel {
     public var showOnboardingSheet = false
     public var detectedLocalModels: [ModelScanCandidate] = []
     public var isScanningModels = false
+    public var modelUpdatesReport: CheckModelUpdatesResponse?
+    public var isCheckingModelUpdates = false
+    public var availableModelUpdateCount: Int {
+        models.filter { $0.updateAvailable }.count
+    }
 
     public var connected = false
     public var isStartingDaemon = false
@@ -419,6 +424,7 @@ public final class RuntimeViewModel {
             async let downloadsTask = client.listDownloads()
             async let configTask = client.systemConfig()
             async let runtimesTask = client.listRuntimes()
+            async let updatesTask = client.getModelUpdates()
 
             let (
                 nextStatus,
@@ -429,6 +435,7 @@ public final class RuntimeViewModel {
                 nextDownloads,
                 nextConfig,
                 nextRuntimes,
+                nextUpdates,
             ) = try await (
                 statusTask,
                 modelsTask,
@@ -437,7 +444,8 @@ public final class RuntimeViewModel {
                 batchesTask,
                 downloadsTask,
                 configTask,
-                runtimesTask
+                runtimesTask,
+                updatesTask
             )
 
             if self.discovery != disc { self.discovery = disc }
@@ -448,6 +456,7 @@ public final class RuntimeViewModel {
             if self.batches != nextBatches { self.batches = nextBatches }
             if self.config != nextConfig { self.config = nextConfig }
             if self.runtimes != nextRuntimes { self.runtimes = nextRuntimes }
+            if self.modelUpdatesReport != nextUpdates { self.modelUpdatesReport = nextUpdates }
 
             var nextTracker = activityTracker
             nextTracker.sync(models: nextModels)
@@ -583,7 +592,16 @@ public final class RuntimeViewModel {
                     idleRemainingSec: nextIdleRemaining,
                     availableQuants: prev.availableQuants,
                     modelPath: prev.modelPath,
-                    memory: memory
+                    memory: memory,
+                    mtpPath: prev.mtpPath,
+                    mtpEnabled: prev.mtpEnabled,
+                    installSource: prev.installSource,
+                    installedRevision: prev.installedRevision,
+                    availableRevision: prev.availableRevision,
+                    updateAvailable: prev.updateAvailable,
+                    updateDownloadBytes: prev.updateDownloadBytes,
+                    updateReleaseNotes: prev.updateReleaseNotes,
+                    updateBlockedReason: prev.updateBlockedReason
                 )
                 if updated != prev {
                     models[idx] = updated
@@ -645,10 +663,21 @@ public final class RuntimeViewModel {
                     mdnsBaseUrl: cur.mdnsBaseUrl,
                     httpBaseUrl: cur.httpBaseUrl,
                     downloadProxy: cur.downloadProxy,
-                    modelOverrides: cur.modelOverrides
+                    modelOverrides: cur.modelOverrides,
+                    registryUrl: cur.registryUrl,
+                    autoCheckModelUpdates: cur.autoCheckModelUpdates,
+                    registryLastCheckedAt: cur.registryLastCheckedAt,
+                    registrySource: cur.registrySource
                 )
             }
             appendLiveEvent(kind: "配置变更", summary: "预算档位切换为 \(tier) (\(budget.totalMB) MB)")
+
+        case .modelUpdatesChecked(_, let updatesAvailable, let modelIds):
+            let summary = updatesAvailable > 0
+                ? "发现 \(updatesAvailable) 个模型更新：\(modelIds.joined(separator: ", "))"
+                : "所有模型权重均已是最新版本"
+            appendLiveEvent(kind: "模型更新", summary: summary)
+            Task { [weak self] in await self?.refresh() }
 
         case .unknown(let raw):
             appendLiveEvent(kind: "系统事件", summary: raw)
@@ -851,6 +880,88 @@ public final class RuntimeViewModel {
             let st = try await client.startModelDownload(id, quant: quant)
             downloads[id] = st
             showToast("已加入下载队列：\(id)", kind: .info)
+        } catch {
+            showToast(describeError(error), kind: .error)
+        }
+    }
+
+    public func checkModelUpdates(refreshRemote: Bool = true, userInitiated: Bool = true) async {
+        guard !isCheckingModelUpdates, let client = makeClient() else { return }
+        isCheckingModelUpdates = true
+        defer { isCheckingModelUpdates = false }
+        do {
+            let report = try await client.checkModelUpdates(refreshRemote: refreshRemote)
+            modelUpdatesReport = report
+            await refresh()
+            if userInitiated {
+                if let err = report.remoteError, !err.isEmpty {
+                    showToast("远端清单刷新失败：\(err)", kind: .warning)
+                } else if report.updatesAvailable > 0 {
+                    showToast("发现 \(report.updatesAvailable) 个模型权重更新", kind: .info)
+                } else {
+                    showToast("所有托管模型权重均已是最新版", kind: .success)
+                }
+            }
+        } catch {
+            if userInitiated {
+                showToast(describeError(error), kind: .error)
+            }
+        }
+    }
+
+    public func updateModel(_ id: String, switchToManaged: Bool = false) async {
+        guard !pendingModelIds.contains(id), let client = makeClient() else { return }
+        pendingModelIds.insert(id)
+        defer { pendingModelIds.remove(id) }
+        do {
+            let st = try await client.updateModel(id, quant: nil, switchToManaged: switchToManaged)
+            downloads[id] = st
+            showToast("已开始增量更新：\(id)", kind: .info)
+        } catch {
+            showToast(describeError(error), kind: .error)
+        }
+    }
+
+    @discardableResult
+    public func updateModelMtp(
+        _ id: String,
+        mtpPath: String? = nil,
+        mtpEnabled: Bool? = nil
+    ) async -> Bool {
+        guard let client = makeClient() else { return false }
+        pendingModelIds.insert(id)
+        defer { pendingModelIds.remove(id) }
+        do {
+            _ = try await client.updateModelConfig(
+                id,
+                update: UpdateModelConfigRequest(
+                    mtpPath: mtpPath,
+                    mtpEnabled: mtpEnabled
+                )
+            )
+            showToast("已更新 \(id) MTP 配置（下次请求自动热重载）", kind: .success)
+            await refresh()
+            return true
+        } catch {
+            showToast(describeError(error), kind: .error)
+            await refresh()
+            return false
+        }
+    }
+
+    public func updateModelUpdateSettings(autoCheck: Bool? = nil, registryUrl: String? = nil) async {
+        guard let client = makeClient() else { return }
+        do {
+            let trimmed = registryUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let clearUrl = trimmed.map(\.isEmpty) ?? false
+            config = try await client.updateSystemConfig(
+                UpdateSystemConfigRequest(
+                    registryUrl: clearUrl ? nil : trimmed,
+                    clearRegistryUrl: clearUrl,
+                    autoCheckModelUpdates: autoCheck
+                )
+            )
+            showToast("已保存模型更新设置", kind: .success)
         } catch {
             showToast(describeError(error), kind: .error)
         }

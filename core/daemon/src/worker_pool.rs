@@ -44,6 +44,19 @@ pub enum SystemEvent {
         budget_tier: BudgetTier,
         budget: ResourceVector,
     },
+    ModelUpdatesChecked {
+        checked_at: String,
+        updates_available: usize,
+        model_ids: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerLaunchFingerprint {
+    pub variant_id: String,
+    pub model_dir: PathBuf,
+    pub mtp_dir: Option<PathBuf>,
+    pub installed_revision: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -169,11 +182,13 @@ pub struct ManagedWorkerMutable {
     pub last_active_at_ms: i64,
     pub active_asr_stream: Option<(String, i64)>,
     pub last_error: Option<(FailureStage, String, Option<String>)>,
+    pub stale_pending_reload: bool,
 }
 
 pub struct ManagedWorker {
     pub model_id: String,
     pub variant: ModelVariant,
+    pub fingerprint: WorkerLaunchFingerprint,
     pub priority: Priority,
     pub endpoint: WorkerEndpoint,
     pub token: String,
@@ -191,6 +206,8 @@ pub struct LiveWorkerSummary {
     pub idle_timeout_sec: u64,
     pub pin_policy: PinPolicy,
     pub idle_remaining_sec: Option<u64>,
+    pub mtp_enabled: bool,
+    pub mtp_path: Option<PathBuf>,
 }
 
 pub type StartupWatchRx = watch::Receiver<Option<Result<Arc<ManagedWorker>, ApiError>>>;
@@ -200,6 +217,7 @@ enum PoolEntry {
     Starting {
         model_id: String,
         variant: ModelVariant,
+        fingerprint: WorkerLaunchFingerprint,
         priority: Priority,
         pin_policy: PinPolicy,
         idle_timeout_sec: u64,
@@ -266,6 +284,7 @@ pub enum WarmLookup {
     WaitStartup(StartupWatchRx),
     WaitTransition,
     NeedsStopDead,
+    StaleNeedsReload,
     NotLoaded,
 }
 
@@ -357,6 +376,7 @@ pub enum ReserveOutcome {
     WaitStartup(StartupWatchRx),
     WaitTransition,
     NeedsStopDead,
+    StaleNeedsReload,
     Admitted(SpawnReservation),
     EvictAndRetry(Vec<String>),
     WaitMemory(oneshot::Receiver<()>),
@@ -541,12 +561,35 @@ impl WorkerPool {
         }
     }
 
-    pub fn try_lease_warm(self: &Arc<Self>, model_id: &str, mark_running: bool) -> WarmLookup {
+    pub fn active_worker_fingerprint(&self, model_id: &str) -> Option<WorkerLaunchFingerprint> {
+        let workers = self.workers.lock().unwrap();
+        match workers.get(model_id) {
+            Some(PoolEntry::Active(w)) => Some(w.fingerprint.clone()),
+            Some(PoolEntry::Starting { fingerprint, .. }) => Some(fingerprint.clone()),
+            None => None,
+        }
+    }
+
+    pub fn try_lease_warm(
+        self: &Arc<Self>,
+        model_id: &str,
+        expected_fingerprint: &WorkerLaunchFingerprint,
+        mark_running: bool,
+    ) -> WarmLookup {
         let existing = {
             let workers = self.workers.lock().unwrap();
             match workers.get(model_id) {
                 Some(PoolEntry::Active(w)) => Some(Ok(Arc::clone(w))),
-                Some(PoolEntry::Starting { startup_rx, .. }) => Some(Err(startup_rx.clone())),
+                Some(PoolEntry::Starting {
+                    startup_rx,
+                    fingerprint,
+                    ..
+                }) => {
+                    if fingerprint != expected_fingerprint {
+                        return WarmLookup::WaitTransition;
+                    }
+                    Some(Err(startup_rx.clone()))
+                }
                 None => None,
             }
         };
@@ -562,6 +605,19 @@ impl WorkerPool {
 
         let (emit_state, emit_mem) = {
             let mut st = worker.mutable.lock().unwrap();
+            if st.stale_pending_reload || worker.fingerprint != *expected_fingerprint {
+                return match st.state {
+                    WorkerState::Starting | WorkerState::Loading | WorkerState::Unloading => {
+                        st.stale_pending_reload = true;
+                        WarmLookup::WaitTransition
+                    }
+                    WorkerState::Stopped | WorkerState::Failed => WarmLookup::NeedsStopDead,
+                    WorkerState::Warm | WorkerState::Running => {
+                        st.stale_pending_reload = true;
+                        WarmLookup::StaleNeedsReload
+                    }
+                };
+            }
             match st.state {
                 WorkerState::Warm | WorkerState::Running => {
                     let prev_state = st.state;
@@ -613,15 +669,40 @@ impl WorkerPool {
         budget_limits: &ResourceVector,
         ctx: &RequestContext,
     ) -> ReserveOutcome {
+        let expected_fp = resolved.launch_fingerprint();
         let epoch = self.memory_waiters.epoch();
         let mut workers = self.workers.lock().unwrap();
         if let Some(entry) = workers.get(&resolved.entry.id) {
             match entry {
-                PoolEntry::Starting { startup_rx, .. } => {
+                PoolEntry::Starting {
+                    startup_rx,
+                    fingerprint,
+                    ..
+                } => {
+                    if fingerprint != &expected_fp {
+                        return ReserveOutcome::WaitTransition;
+                    }
                     return ReserveOutcome::WaitStartup(startup_rx.clone());
                 }
                 PoolEntry::Active(w) => {
-                    let st = w.mutable.lock().unwrap();
+                    let mut st = w.mutable.lock().unwrap();
+                    if st.stale_pending_reload || w.fingerprint != expected_fp {
+                        return match st.state {
+                            WorkerState::Starting
+                            | WorkerState::Loading
+                            | WorkerState::Unloading => {
+                                st.stale_pending_reload = true;
+                                ReserveOutcome::WaitTransition
+                            }
+                            WorkerState::Stopped | WorkerState::Failed => {
+                                ReserveOutcome::NeedsStopDead
+                            }
+                            WorkerState::Warm | WorkerState::Running => {
+                                st.stale_pending_reload = true;
+                                ReserveOutcome::StaleNeedsReload
+                            }
+                        };
+                    }
                     return match st.state {
                         WorkerState::Warm | WorkerState::Running => ReserveOutcome::AlreadyWarm,
                         WorkerState::Starting | WorkerState::Loading | WorkerState::Unloading => {
@@ -636,9 +717,10 @@ impl WorkerPool {
         }
 
         let snapshots = Self::snapshot_from_map(&self.profile, &workers);
+        let effective_fp = resolved.effective_footprint();
         let incoming = AdmissionRequest {
             model_id: resolved.entry.id.clone(),
-            footprint: normalize_resource_for_profile(&self.profile, &resolved.variant.footprint),
+            footprint: normalize_resource_for_profile(&self.profile, &effective_fp),
         };
 
         match plan_admission(budget_limits, &snapshots, &incoming) {
@@ -650,6 +732,7 @@ impl WorkerPool {
                     PoolEntry::Starting {
                         model_id: resolved.entry.id.clone(),
                         variant: resolved.variant.clone(),
+                        fingerprint: expected_fp,
                         priority: resolved.entry.lifecycle.default_priority,
                         pin_policy: resolved.pin_policy,
                         idle_timeout_sec: resolved.idle_timeout_sec,
@@ -787,6 +870,7 @@ impl WorkerPool {
             mode,
             model_id: resolved.entry.id.clone(),
             model_dir: resolved.model_dir.clone(),
+            mtp_dir: resolved.mtp_dir.clone(),
             ipc_path: sock_path.clone(),
             auth_token_env: "ACPM_WORKER_TOKEN".to_string(),
             auth_token: token.clone(),
@@ -890,6 +974,7 @@ impl WorkerPool {
         let worker = Arc::new(ManagedWorker {
             model_id: resolved.entry.id.clone(),
             variant: resolved.variant.clone(),
+            fingerprint: resolved.launch_fingerprint(),
             priority: resolved.entry.lifecycle.default_priority,
             endpoint,
             token,
@@ -900,7 +985,7 @@ impl WorkerPool {
             mutable: Mutex::new(ManagedWorkerMutable {
                 state: WorkerState::Starting,
                 model_load_ms: None,
-                actual_memory: Some(resolved.variant.footprint.clone()),
+                actual_memory: Some(resolved.effective_footprint()),
                 pin_policy: resolved.pin_policy,
                 idle_timeout_sec: resolved.idle_timeout_sec,
                 kv_cache_entries: 0,
@@ -909,6 +994,7 @@ impl WorkerPool {
                 last_active_at_ms: now_ms,
                 active_asr_stream: None,
                 last_error: None,
+                stale_pending_reload: false,
             }),
         });
 
@@ -1167,6 +1253,90 @@ impl WorkerPool {
         }
     }
 
+    pub async fn stop_worker_if_idle(&self, model_id: &str) -> bool {
+        let now_ms = Utc::now().timestamp_millis();
+        let worker = {
+            let workers = self.workers.lock().unwrap();
+            match workers.get(model_id) {
+                Some(PoolEntry::Active(w)) => {
+                    let mut st = w.mutable.lock().unwrap();
+                    if st.in_flight > 0
+                        || matches!(
+                            st.state,
+                            WorkerState::Starting | WorkerState::Loading | WorkerState::Unloading
+                        )
+                        || has_live_asr_stream(&st, now_ms)
+                    {
+                        st.stale_pending_reload = true;
+                        None
+                    } else {
+                        if st.state != WorkerState::Failed {
+                            st.state = WorkerState::Unloading;
+                        }
+                        st.active_asr_stream = None;
+                        Some(Arc::clone(w))
+                    }
+                }
+                _ => None,
+            }
+        };
+        let Some(worker) = worker else {
+            return false;
+        };
+        self.shutdown_unloading_worker(model_id, worker).await;
+        true
+    }
+
+    pub async fn drain_and_stop_worker(&self, model_id: &str, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let status = {
+                let workers = self.workers.lock().unwrap();
+                match workers.get(model_id) {
+                    None => Ok(true),
+                    Some(PoolEntry::Starting { .. }) => Err(()),
+                    Some(PoolEntry::Active(w)) => {
+                        let mut st = w.mutable.lock().unwrap();
+                        st.stale_pending_reload = true;
+                        let now_ms = Utc::now().timestamp_millis();
+                        if st.in_flight == 0
+                            && !matches!(
+                                st.state,
+                                WorkerState::Starting
+                                    | WorkerState::Loading
+                                    | WorkerState::Unloading
+                            )
+                            && !has_live_asr_stream(&st, now_ms)
+                        {
+                            Ok(false)
+                        } else {
+                            Err(())
+                        }
+                    }
+                }
+            };
+
+            match status {
+                Ok(true) => return true,
+                Ok(false) => {
+                    if self.stop_worker_if_idle(model_id).await {
+                        return true;
+                    }
+                }
+                Err(()) => {}
+            }
+
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            tokio::select! {
+                _ = self.state_notify.notified() => {}
+                _ = tokio::time::sleep(rem.min(Duration::from_millis(250))) => {}
+            }
+        }
+    }
+
     pub async fn stop_and_remove_worker(&self, model_id: &str) {
         let worker = {
             let workers = self.workers.lock().unwrap();
@@ -1405,11 +1575,14 @@ impl WorkerPool {
                             idle_timeout_sec: st.idle_timeout_sec,
                             pin_policy: st.pin_policy,
                             idle_remaining_sec: remaining,
+                            mtp_enabled: w.fingerprint.mtp_dir.is_some(),
+                            mtp_path: w.fingerprint.mtp_dir.clone(),
                         },
                     );
                 }
                 PoolEntry::Starting {
                     variant,
+                    fingerprint,
                     idle_timeout_sec,
                     pin_policy,
                     ..
@@ -1423,6 +1596,8 @@ impl WorkerPool {
                             idle_timeout_sec: *idle_timeout_sec,
                             pin_policy: *pin_policy,
                             idle_remaining_sec: None,
+                            mtp_enabled: fingerprint.mtp_dir.is_some(),
+                            mtp_path: fingerprint.mtp_dir.clone(),
                         },
                     );
                 }

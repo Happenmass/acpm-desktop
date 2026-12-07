@@ -634,6 +634,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                         decode_ms: started.elapsed().as_secs_f64() * 1000.0,
                         kv_cache_hit: None,
                         voice_cache_hit: None,
+                        ..Default::default()
                     }),
                 })
             })

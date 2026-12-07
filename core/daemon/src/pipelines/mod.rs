@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 pub struct PipelineEnv {
-    pub registry: ModelRegistry,
+    pub registry: RwLock<Arc<ModelRegistry>>,
     pub profile: HostProfile,
     pub paths: RuntimePaths,
     pub pool: Arc<WorkerPool>,
@@ -27,6 +27,14 @@ pub struct PipelineEnv {
 }
 
 impl PipelineEnv {
+    pub fn registry(&self) -> Arc<ModelRegistry> {
+        Arc::clone(&self.registry.read().unwrap())
+    }
+
+    pub fn replace_registry(&self, next: Arc<ModelRegistry>) {
+        *self.registry.write().unwrap() = next;
+    }
+
     pub fn record_caller(&self, caller: &str) {
         let key = if caller.trim().is_empty() {
             "unknown"
@@ -73,8 +81,9 @@ impl PipelineEnv {
         operation: &str,
     ) -> Result<ResolvedModel, ApiError> {
         let overrides = self.model_overrides.read().unwrap().clone();
+        let registry = self.registry();
         match resolve_installed_model(
-            &self.registry,
+            &registry,
             &self.profile.platform,
             &self.paths.models_dir,
             &overrides,

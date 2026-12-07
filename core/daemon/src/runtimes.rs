@@ -19,6 +19,7 @@ pub struct WorkerLaunchSpec {
     pub mode: WorkerMode,
     pub model_id: String,
     pub model_dir: PathBuf,
+    pub mtp_dir: Option<PathBuf>,
     pub ipc_path: PathBuf,
     pub auth_token_env: String,
     pub auth_token: String,
@@ -247,8 +248,13 @@ impl RuntimeRegistry {
             .arg("--model-id")
             .arg(&spec.model_id)
             .arg("--model-dir")
-            .arg(&spec.model_dir)
-            .arg("--ipc-path")
+            .arg(&spec.model_dir);
+        if spec.mode == WorkerMode::Llm {
+            if let Some(ref mtp_dir) = spec.mtp_dir {
+                cmd.arg("--mtp-dir").arg(mtp_dir);
+            }
+        }
+        cmd.arg("--ipc-path")
             .arg(&spec.ipc_path)
             .arg("--auth-token-env")
             .arg(&spec.auth_token_env)
@@ -906,6 +912,7 @@ mod tests {
                     mode: WorkerMode::Segment,
                     model_id: "video-seg-sam2.1-large".to_string(),
                     model_dir: root.join("weights"),
+                    mtp_dir: None,
                     ipc_path: root.join("w.sock"),
                     auth_token_env: "ACPM_WORKER_TOKEN".to_string(),
                     auth_token: "tok".to_string(),
@@ -923,6 +930,100 @@ mod tests {
         assert_eq!(args[0], "-u");
         assert_eq!(args[1], script.display().to_string());
         assert!(args.windows(2).any(|w| w == ["--mode", "segment"]));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_launch_command_passes_mtp_dir_only_for_llm() {
+        let root = std::env::temp_dir().join(format!("acpm-rt-mtp-{}", Uuid::new_v4()));
+        let data_dir = root.join("data");
+        let mlx_bin = root.join("acpm-worker-mlx");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(&mlx_bin, b"bin").unwrap();
+
+        let mut cli_overrides = BTreeMap::new();
+        cli_overrides.insert(RUNTIME_MLX_SWIFT.to_string(), mlx_bin);
+        let reg = RuntimeRegistry::new(data_dir, BTreeMap::new(), cli_overrides, None);
+        let model_reg = ModelRegistry::embedded_default().unwrap();
+
+        let (_, llm_variant) = model_reg
+            .resolve_variant("yanmo-correct-4b-cot", "darwin-arm64", None)
+            .unwrap();
+        let mtp_path = root.join("mtp-v17");
+        let cmd_with_mtp = reg
+            .build_launch_command(
+                llm_variant,
+                &WorkerLaunchSpec {
+                    mode: WorkerMode::Llm,
+                    model_id: "yanmo-correct-4b-cot".to_string(),
+                    model_dir: root.join("llm-v17"),
+                    mtp_dir: Some(mtp_path.clone()),
+                    ipc_path: root.join("llm.sock"),
+                    auth_token_env: "ACPM_WORKER_TOKEN".to_string(),
+                    auth_token: "tok".to_string(),
+                    memory_limit_mb: 8192,
+                    threads: 4,
+                },
+            )
+            .unwrap();
+        let args_with: Vec<String> = cmd_with_mtp
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_with
+            .windows(2)
+            .any(|w| w == ["--mtp-dir", &mtp_path.display().to_string()]));
+
+        let cmd_without_mtp = reg
+            .build_launch_command(
+                llm_variant,
+                &WorkerLaunchSpec {
+                    mode: WorkerMode::Llm,
+                    model_id: "yanmo-correct-4b-cot".to_string(),
+                    model_dir: root.join("llm-v17"),
+                    mtp_dir: None,
+                    ipc_path: root.join("llm2.sock"),
+                    auth_token_env: "ACPM_WORKER_TOKEN".to_string(),
+                    auth_token: "tok".to_string(),
+                    memory_limit_mb: 8192,
+                    threads: 4,
+                },
+            )
+            .unwrap();
+        let args_without: Vec<String> = cmd_without_mtp
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args_without.iter().any(|a| a == "--mtp-dir"));
+
+        let (_, asr_variant) = model_reg
+            .resolve_variant("qwen3-asr-0.6b", "darwin-arm64", None)
+            .unwrap();
+        let cmd_asr = reg
+            .build_launch_command(
+                asr_variant,
+                &WorkerLaunchSpec {
+                    mode: WorkerMode::Asr,
+                    model_id: "qwen3-asr-0.6b".to_string(),
+                    model_dir: root.join("asr"),
+                    mtp_dir: Some(mtp_path),
+                    ipc_path: root.join("asr.sock"),
+                    auth_token_env: "ACPM_WORKER_TOKEN".to_string(),
+                    auth_token: "tok".to_string(),
+                    memory_limit_mb: 4096,
+                    threads: 4,
+                },
+            )
+            .unwrap();
+        let args_asr: Vec<String> = cmd_asr
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args_asr.iter().any(|a| a == "--mtp-dir"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

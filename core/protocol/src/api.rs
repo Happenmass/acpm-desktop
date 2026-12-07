@@ -17,6 +17,12 @@ pub struct TimingMetrics {
     pub kv_cache_hit: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_cache_hit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_proposed_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_accepted_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_passthrough_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -873,6 +879,17 @@ pub struct SpeechBatchState {
     pub items: Vec<SpeechBatchItemStatus>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelInstallSource {
+    Managed,
+    LocalOverride,
+    Bundled,
+    HfCache,
+    #[default]
+    NotInstalled,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelStatusInfo {
     pub id: String,
@@ -891,6 +908,24 @@ pub struct ModelStatusInfo {
     pub available_quants: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp_path: Option<String>,
+    #[serde(default)]
+    pub mtp_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_source: Option<ModelInstallSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_revision: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_download_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_release_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_blocked_reason: Option<String>,
     pub memory: ResourceVector,
 }
 
@@ -909,6 +944,54 @@ pub enum ModelDownloadStatus {
 pub struct StartDownloadRequest {
     #[serde(default)]
     pub quant: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckModelUpdatesRequest {
+    #[serde(default)]
+    pub refresh_remote: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateModelRequest {
+    #[serde(default)]
+    pub quant: Option<String>,
+    #[serde(default)]
+    pub switch_to_managed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUpdateSummary {
+    pub model_id: String,
+    pub variant_id: String,
+    pub install_source: ModelInstallSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed_revision: Option<String>,
+    pub available_revision: String,
+    pub update_available: bool,
+    pub download_bytes: u64,
+    pub total_bytes: u64,
+    pub changed_files: usize,
+    pub reused_files: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_runtime_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckModelUpdatesResponse {
+    pub checked_at: String,
+    pub registry_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_url: Option<String>,
+    pub remote_refreshed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_error: Option<String>,
+    pub updates_available: usize,
+    pub models: Vec<ModelUpdateSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -932,6 +1015,10 @@ pub struct ModelDownloadState {
 pub struct ModelConfigOverrideSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -957,6 +1044,14 @@ pub struct SystemConfigResponse {
     pub http_base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_url: Option<String>,
+    #[serde(default)]
+    pub auto_check_model_updates: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_last_checked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_source: Option<String>,
     #[serde(default)]
     pub model_overrides: BTreeMap<String, ModelConfigOverrideSummary>,
 }
@@ -973,6 +1068,12 @@ pub struct UpdateSystemConfigRequest {
     pub download_proxy: Option<String>,
     #[serde(default)]
     pub clear_download_proxy: bool,
+    #[serde(default)]
+    pub registry_url: Option<String>,
+    #[serde(default)]
+    pub clear_registry_url: bool,
+    #[serde(default)]
+    pub auto_check_model_updates: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -985,6 +1086,10 @@ pub struct UpdateModelConfigRequest {
     pub quant: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub mtp_path: Option<String>,
+    #[serde(default)]
+    pub mtp_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

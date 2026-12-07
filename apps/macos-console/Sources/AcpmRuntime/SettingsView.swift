@@ -16,6 +16,8 @@ struct SettingsView: View {
     @State private var showProxySaved = false
     @State private var proxyInput = ""
     @State private var proxyValidationError: String?
+    @State private var registryURLInput = ""
+    @State private var showRegistrySaved = false
     @State private var snippetKind: SnippetKind = .curl
 
     private enum SnippetKind: String, CaseIterable, Identifiable {
@@ -91,6 +93,8 @@ struct SettingsView: View {
             }
 
             updateSection
+
+            modelUpdateSection
 
             Section("快速引导") {
                 LabeledContent("本地模型扫描向导") {
@@ -179,6 +183,67 @@ struct SettingsView: View {
                     Button("前往 GitHub 下载…") {
                         NSWorkspace.shared.open(update.releasePageURL)
                     }
+                }
+            }
+        }
+    }
+
+    private var modelUpdateSection: some View {
+        Section("模型权重更新") {
+            Toggle(
+                "自动检查模型权重更新",
+                isOn: Binding(
+                    get: { viewModel.config?.autoCheckModelUpdates ?? true },
+                    set: { next in
+                        Task { await viewModel.updateModelUpdateSettings(autoCheck: next) }
+                    }
+                )
+            )
+            .disabled(!viewModel.connected)
+
+            LabeledContent("Manifest 地址") {
+                HStack(spacing: AcpmTheme.Spacing.s) {
+                    TextField("留空使用官方 GitHub 清单", text: $registryURLInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption.monospaced())
+                        .frame(width: 240)
+                        .onSubmit {
+                            Task {
+                                await viewModel.updateModelUpdateSettings(registryUrl: registryURLInput)
+                                flashSaved($showRegistrySaved)
+                            }
+                        }
+
+                    Button("应用") {
+                        Task {
+                            await viewModel.updateModelUpdateSettings(registryUrl: registryURLInput)
+                            flashSaved($showRegistrySaved)
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(!viewModel.connected)
+
+                    InlineSavedBadge(visible: showRegistrySaved)
+                }
+            }
+
+            LabeledContent("权重检查状态") {
+                HStack(spacing: AcpmTheme.Spacing.s) {
+                    if let src = viewModel.config?.registrySource {
+                        Text(src)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    if let checked = viewModel.config?.registryLastCheckedAt {
+                        Text(checked)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Button(viewModel.isCheckingModelUpdates ? "正在检查…" : "立即检查模型更新") {
+                        Task { await viewModel.checkModelUpdates(refreshRemote: true, userInitiated: true) }
+                    }
+                    .disabled(!viewModel.connected || viewModel.isCheckingModelUpdates)
                 }
             }
         }
@@ -798,6 +863,7 @@ struct SettingsView: View {
         } else {
             customBudgetEnabled = false
         }
+        registryURLInput = cfg.registryUrl ?? ""
     }
 
     private func flashSaved(_ binding: Binding<Bool>) {

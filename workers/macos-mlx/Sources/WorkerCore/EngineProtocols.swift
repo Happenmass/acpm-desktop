@@ -60,6 +60,9 @@ public struct LLMGenerationResult: Sendable {
     public let prefillMs: Double
     public let decodeMs: Double
     public let promptStartsThink: Bool
+    public let speculativeProposedTokens: Int?
+    public let speculativeAcceptedTokens: Int?
+    public let speculativePassthroughReason: String?
 
     public init(
         rawText: String,
@@ -69,7 +72,10 @@ public struct LLMGenerationResult: Sendable {
         prefillMs: Double,
         decodeMs: Double,
         ttftMs: Double? = nil,
-        promptStartsThink: Bool = false
+        promptStartsThink: Bool = false,
+        speculativeProposedTokens: Int? = nil,
+        speculativeAcceptedTokens: Int? = nil,
+        speculativePassthroughReason: String? = nil
     ) {
         self.rawText = rawText
         self.promptTokens = promptTokens
@@ -79,6 +85,9 @@ public struct LLMGenerationResult: Sendable {
         self.decodeMs = decodeMs
         self.ttftMs = ttftMs ?? prefillMs
         self.promptStartsThink = promptStartsThink
+        self.speculativeProposedTokens = speculativeProposedTokens
+        self.speculativeAcceptedTokens = speculativeAcceptedTokens
+        self.speculativePassthroughReason = speculativePassthroughReason
     }
 }
 

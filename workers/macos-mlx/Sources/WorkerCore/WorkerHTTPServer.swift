@@ -741,7 +741,7 @@ public final class WorkerHTTPServer: @unchecked Sendable {
                             "text": text,
                         ])
                     case .done(let res):
-                        return sendNDJSON([
+                        var doneObj: [String: Any] = [
                             "type": "done",
                             "prompt_tokens": res.promptTokens,
                             "completion_tokens": res.completionTokens,
@@ -750,7 +750,17 @@ public final class WorkerHTTPServer: @unchecked Sendable {
                             "prefill_ms": res.prefillMs,
                             "decode_ms": res.decodeMs,
                             "prompt_starts_think": res.promptStartsThink,
-                        ])
+                        ]
+                        if let proposed = res.speculativeProposedTokens {
+                            doneObj["speculative_proposed_tokens"] = proposed
+                        }
+                        if let accepted = res.speculativeAcceptedTokens {
+                            doneObj["speculative_accepted_tokens"] = accepted
+                        }
+                        if let passthrough = res.speculativePassthroughReason {
+                            doneObj["speculative_passthrough_reason"] = passthrough
+                        }
+                        return sendNDJSON(doneObj)
                     }
                 }
             } catch {
@@ -819,6 +829,22 @@ public final class WorkerHTTPServer: @unchecked Sendable {
             messageObj["reasoning_content"] = reasoning
         }
 
+        var timingObj: [String: Any] = [
+            "ttft_ms": res.ttftMs,
+            "prefill_ms": res.prefillMs,
+            "decode_ms": res.decodeMs,
+            "kv_cache_hit": res.kvCacheHit,
+        ]
+        if let proposed = res.speculativeProposedTokens {
+            timingObj["speculative_proposed_tokens"] = proposed
+        }
+        if let accepted = res.speculativeAcceptedTokens {
+            timingObj["speculative_accepted_tokens"] = accepted
+        }
+        if let passthrough = res.speculativePassthroughReason {
+            timingObj["speculative_passthrough_reason"] = passthrough
+        }
+
         var payload: [String: Any] = [
             "id": "chatcmpl-\(UUID().uuidString.prefix(12))",
             "object": "chat.completion",
@@ -834,12 +860,7 @@ public final class WorkerHTTPServer: @unchecked Sendable {
                 "completion_tokens": res.completionTokens,
                 "total_tokens": res.promptTokens + res.completionTokens,
             ],
-            "x_acpm_timing": [
-                "ttft_ms": res.ttftMs,
-                "prefill_ms": res.prefillMs,
-                "decode_ms": res.decodeMs,
-                "kv_cache_hit": res.kvCacheHit,
-            ],
+            "x_acpm_timing": timingObj,
         ]
         if isInternalRoute {
             payload["raw_text"] = res.rawText

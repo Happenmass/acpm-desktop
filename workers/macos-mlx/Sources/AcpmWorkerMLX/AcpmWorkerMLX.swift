@@ -89,13 +89,22 @@ private final class WorkerRuntimeDelegate: WorkerServerDelegate, @unchecked Send
         let memMB = ProcessMemory.currentUnifiedMB()
         var list: [[String: Any]] = []
         if let llmEngine {
-            list.append([
+            let mtp = await llmEngine.mtpStatus()
+            var info: [String: Any] = [
                 "id": llmEngine.modelId,
                 "capability": "llm",
                 "state": state,
                 "kv_cache_entries": await llmEngine.cachedPrefixCount(),
+                "mtp_enabled": mtp.enabled,
                 "memory": ["unified_mb": memMB],
-            ])
+            ]
+            if let dir = mtp.dir {
+                info["mtp_dir"] = dir
+            }
+            if let err = mtp.error {
+                info["mtp_error"] = err
+            }
+            list.append(info)
         }
         if let asrEngine {
             list.append([
@@ -449,7 +458,16 @@ struct AcpmWorkerMLXEntry {
         }
 
         WorkerFrameEmitter.emit(.stateFrame(.loading))
-        let loadMs = try await engine.load(from: URL(fileURLWithPath: modelDirPath))
+        let loadMs: Double
+        if let llmEngine {
+            loadMs = try await llmEngine.load(
+                from: URL(fileURLWithPath: modelDirPath),
+                mtpDrafterDirectory: options.mtpDir.map { URL(fileURLWithPath: $0) },
+                mtpBlockSize: options.mtpBlockSize
+            )
+        } else {
+            loadMs = try await engine.load(from: URL(fileURLWithPath: modelDirPath))
+        }
 
         let shutdownLatch = ShutdownLatch()
         let delegate = WorkerRuntimeDelegate(
@@ -566,7 +584,11 @@ struct AcpmWorkerMLXEntry {
 
         if let llmDir = options.llmDir {
             let e = MLXLLMEngine(modelId: "yanmo-correct-4b-cot")
-            totalLoadMs += try await e.load(from: URL(fileURLWithPath: llmDir))
+            totalLoadMs += try await e.load(
+                from: URL(fileURLWithPath: llmDir),
+                mtpDrafterDirectory: options.mtpDir.map { URL(fileURLWithPath: $0) },
+                mtpBlockSize: options.mtpBlockSize
+            )
             llmEngine = e
             caps.append("llm")
         }
@@ -703,7 +725,11 @@ struct AcpmWorkerMLXEntry {
         if let llmDir = options.llmDir {
             let llmEngine = MLXLLMEngine(modelId: "yanmo-correct-4b-cot", maxCacheSlots: 4)
             let preLoadMB = ProcessMemory.currentUnifiedMB()
-            let loadMs = try await llmEngine.load(from: URL(fileURLWithPath: llmDir))
+            let loadMs = try await llmEngine.load(
+                from: URL(fileURLWithPath: llmDir),
+                mtpDrafterDirectory: options.mtpDir.map { URL(fileURLWithPath: $0) },
+                mtpBlockSize: options.mtpBlockSize
+            )
             let warmMB = ProcessMemory.currentUnifiedMB()
             var peakMB = warmMB
 
@@ -931,9 +957,9 @@ struct AcpmWorkerMLXEntry {
         print(
             """
             Usage:
-              acpm-worker-mlx --mode <llm|asr|tts> --model-id <id> [--model-dir <path>] [--ipc-path <sock>] [--listen <host:port>] [--mdns-host <acpm.local>] [--probe]
-              acpm-worker-mlx --mode serve-all --llm-dir <dir> --asr-dir <dir> --tts-dir <dir> [--listen 0.0.0.0:18790] [--mdns-host acpm.local] [--token <secret>]
-              acpm-worker-mlx --mode benchmark --llm-dir <dir> --asr-dir <dir> --tts-dir <dir> --corpus <json> [--audio <wav>] [--ref-audio <wav>] [--ref-text <text>] --out-json <path>
+              acpm-worker-mlx --mode <llm|asr|tts> --model-id <id> [--model-dir <path>] [--mtp-dir <path>] [--mtp-block-size <n>] [--ipc-path <sock>] [--listen <host:port>] [--mdns-host <acpm.local>] [--probe]
+              acpm-worker-mlx --mode serve-all --llm-dir <dir> [--mtp-dir <path>] [--mtp-block-size <n>] --asr-dir <dir> --tts-dir <dir> [--listen 0.0.0.0:18790] [--mdns-host acpm.local] [--token <secret>]
+              acpm-worker-mlx --mode benchmark --llm-dir <dir> [--mtp-dir <path>] [--mtp-block-size <n>] --asr-dir <dir> --tts-dir <dir> --corpus <json> [--audio <wav>] [--ref-audio <wav>] [--ref-text <text>] --out-json <path>
             """
         )
     }

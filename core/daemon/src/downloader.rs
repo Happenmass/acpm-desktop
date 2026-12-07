@@ -1,16 +1,19 @@
 use crate::supervisor::{RequestContext, RuntimeSupervisor};
+use crate::weight_store::{
+    compute_file_sha256, read_installed_ledger, write_installed_ledger, InstalledFileRecord,
+    InstalledLedger,
+};
 use acpm_protocol::{
     ApiError, Capability, ErrorCode, FailureStage, ModelDownloadState, ModelDownloadStatus,
     ModelFile,
 };
-use acpm_registry::{ModelRegistry, RegistryError};
+use acpm_registry::{semver_satisfies, ModelRegistry, RegistryError};
 use chrono::Utc;
 use futures_util::StreamExt;
 use reqwest::{header, Client, StatusCode};
-use serde::Serialize;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::io::Read;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -94,14 +97,6 @@ impl DownloadEntry {
     }
 }
 
-#[derive(Serialize)]
-struct CompleteMarker {
-    model_id: String,
-    variant_id: String,
-    completed_at: String,
-    files: Vec<String>,
-}
-
 #[derive(Clone)]
 pub struct DownloadManager {
     supervisor: RuntimeSupervisor,
@@ -177,10 +172,39 @@ impl DownloadManager {
         request_id: String,
         caller: String,
     ) -> Result<ModelDownloadState, DownloadError> {
+        self.start_task(model_id, quant, false, false, request_id, caller)
+    }
+
+    pub fn start_update(
+        &self,
+        model_id: &str,
+        quant: Option<String>,
+        switch_to_managed: bool,
+        request_id: String,
+        caller: String,
+    ) -> Result<ModelDownloadState, DownloadError> {
+        self.start_task(
+            model_id,
+            quant,
+            switch_to_managed,
+            true,
+            request_id,
+            caller,
+        )
+    }
+
+    fn start_task(
+        &self,
+        model_id: &str,
+        quant: Option<String>,
+        switch_to_managed: bool,
+        reject_local_override: bool,
+        request_id: String,
+        caller: String,
+    ) -> Result<ModelDownloadState, DownloadError> {
         let platform = self.supervisor.profile().platform.clone();
-        let (entry, variant) = self
-            .supervisor
-            .registry()
+        let reg = self.supervisor.registry();
+        let (entry, variant) = reg
             .resolve_variant(model_id, &platform, quant.as_deref())
             .map_err(|e| match e {
                 RegistryError::ModelNotFound(id) => DownloadError::NotFound {
@@ -206,12 +230,37 @@ impl DownloadManager {
                     .to_string(),
             });
         }
-        if variant.files.is_empty() {
+        let all_files: Vec<ModelFile> = variant.all_files().into_iter().cloned().collect();
+        if all_files.is_empty() {
             return Err(DownloadError::InvalidRequest {
                 code: "NO_VARIANT_FILES",
                 message: format!(
                     "Variant '{}' has no downloadable files declared.",
                     variant.variant_id
+                ),
+            });
+        }
+        if let Some(min_ver) = variant.min_runtime_version.as_deref() {
+            let cur_ver = env!("CARGO_PKG_VERSION");
+            if !semver_satisfies(cur_ver, min_ver) {
+                return Err(DownloadError::InvalidRequest {
+                    code: "RUNTIME_UPGRADE_REQUIRED",
+                    message: format!(
+                        "Model '{}' requires AcpmRuntime >= {min_ver} (current {cur_ver}).",
+                        entry.id
+                    ),
+                });
+            }
+        }
+        if reject_local_override
+            && self.supervisor.is_external_model_path(&entry.id)
+            && !switch_to_managed
+        {
+            return Err(DownloadError::InvalidRequest {
+                code: "LOCAL_OVERRIDE_PROTECTED",
+                message: format!(
+                    "Model '{}' uses an external local path; set switch_to_managed=true to replace it with a daemon-managed copy.",
+                    entry.id
                 ),
             });
         }
@@ -228,22 +277,26 @@ impl DownloadManager {
             }
         }
 
-        let variant = variant.clone();
-        let variant_dir = ModelRegistry::variant_dir(
-            &self.supervisor.paths().models_dir,
-            &entry.id,
-            &variant,
-        );
-        let total_bytes: u64 = variant.files.iter().map(|f| f.size).sum();
-        let files_total = variant.files.len();
+        let variant_id = variant.variant_id.clone();
+        let revision = variant.effective_revision();
+        let variant_dir =
+            ModelRegistry::variant_dir(&self.supervisor.paths().models_dir, &entry.id, variant);
+        let staging_dir = self
+            .supervisor
+            .paths()
+            .models_dir
+            .join(&entry.id)
+            .join(format!(".staging-{variant_id}"));
+        let total_bytes: u64 = all_files.iter().map(|f| f.size).sum();
+        let files_total = all_files.len();
 
         let initial = ModelDownloadState {
             model_id: entry.id.clone(),
-            variant_id: variant.variant_id.clone(),
+            variant_id: variant_id.clone(),
             status: ModelDownloadStatus::Queued,
             downloaded_bytes: 0,
             total_bytes,
-            current_file: variant.files.first().map(|f| f.path.clone()),
+            current_file: all_files.first().map(|f| f.path.clone()),
             files_completed: 0,
             files_total,
             sha256_verified: false,
@@ -267,9 +320,12 @@ impl DownloadManager {
         tokio::spawn(async move {
             mgr.run_download_task(
                 model_id_owned,
-                variant.variant_id,
-                variant.files,
+                variant_id,
+                revision,
+                all_files,
                 variant_dir,
+                staging_dir,
+                switch_to_managed,
                 request_id,
                 caller,
                 dl_entry,
@@ -286,19 +342,22 @@ impl DownloadManager {
         self,
         model_id: String,
         variant_id: String,
+        revision: String,
         files: Vec<ModelFile>,
         variant_dir: PathBuf,
+        staging_dir: PathBuf,
+        switch_to_managed: bool,
         request_id: String,
         caller: String,
         entry: Arc<DownloadEntry>,
         mut cancel_rx: watch::Receiver<bool>,
     ) {
-        if let Err(err) = std::fs::create_dir_all(&variant_dir) {
+        if let Err(err) = std::fs::create_dir_all(&staging_dir) {
             entry.update_and_emit(&self.supervisor, |st| {
                 st.status = ModelDownloadStatus::Failed;
                 st.error = Some(format!(
-                    "Failed creating model directory {}: {err}",
-                    variant_dir.display()
+                    "Failed creating staging directory {}: {err}",
+                    staging_dir.display()
                 ));
             });
             return;
@@ -314,6 +373,18 @@ impl DownloadManager {
                 return;
             }
         };
+
+        let existing_ledger = read_installed_ledger(&variant_dir)
+            .filter(|l| l.variant_id == variant_id);
+        let ledger_by_path: HashMap<String, InstalledFileRecord> = existing_ledger
+            .as_ref()
+            .map(|l| {
+                l.file_records
+                    .iter()
+                    .map(|r| (r.path.clone(), r.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let mut completed_prefix_bytes = 0u64;
         for (idx, file_spec) in files.iter().enumerate() {
@@ -334,7 +405,7 @@ impl DownloadManager {
                     return;
                 }
             };
-            let dest_path = variant_dir.join(&rel_path);
+            let dest_path = staging_dir.join(&rel_path);
             let part_path = partial_file_path(&dest_path);
 
             if let Some(parent) = dest_path.parent() {
@@ -347,7 +418,7 @@ impl DownloadManager {
                 }
             }
 
-            // Skip files already present cleanly with verified size & SHA-256.
+            // 1. Skip files already staged cleanly with verified size & SHA-256.
             if let Ok(meta) = std::fs::metadata(&dest_path) {
                 if meta.is_file() && meta.len() == file_spec.size {
                     let check_path = dest_path.clone();
@@ -368,6 +439,55 @@ impl DownloadManager {
                             st.files_completed = idx + 1;
                         });
                         continue;
+                    }
+                    let _ = std::fs::remove_file(&dest_path);
+                }
+            }
+
+            // 2. Reuse unchanged file from current installed variant_dir via hard link (fallback copy).
+            let existing_live = variant_dir.join(&rel_path);
+            if let Ok(live_meta) = std::fs::metadata(&existing_live) {
+                if live_meta.is_file() && live_meta.len() == file_spec.size {
+                    let ledger_ok = ledger_by_path.get(&file_spec.path).is_some_and(|rec| {
+                        rec.size == file_spec.size
+                            && rec.sha256.eq_ignore_ascii_case(&file_spec.sha256)
+                    });
+                    let check_live = existing_live.clone();
+                    let expected_sha = file_spec.sha256.clone();
+                    let live_matches = if ledger_ok {
+                        true
+                    } else {
+                        tokio::task::spawn_blocking(move || {
+                            compute_file_sha256(&check_live)
+                                .map(|h| h.eq_ignore_ascii_case(&expected_sha))
+                                .unwrap_or(false)
+                        })
+                        .await
+                        .unwrap_or(false)
+                    };
+                    if live_matches {
+                        let linked = std::fs::hard_link(&existing_live, &dest_path).is_ok()
+                            || std::fs::copy(&existing_live, &dest_path).is_ok();
+                        if linked {
+                            completed_prefix_bytes += file_spec.size;
+                            entry.update_and_emit(&self.supervisor, |st| {
+                                st.status = ModelDownloadStatus::Downloading;
+                                st.downloaded_bytes = completed_prefix_bytes;
+                                st.current_file = Some(file_spec.path.clone());
+                                st.files_completed = idx + 1;
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Migrate any pre-existing legacy .part file from variant_dir to staging_dir for Range resume.
+            let legacy_part = partial_file_path(&existing_live);
+            if !part_path.exists() && legacy_part.is_file() {
+                if std::fs::rename(&legacy_part, &part_path).is_err() {
+                    if std::fs::copy(&legacy_part, &part_path).is_ok() {
+                        let _ = std::fs::remove_file(&legacy_part);
                     }
                 }
             }
@@ -412,19 +532,112 @@ impl DownloadManager {
             }
         }
 
-        let marker = CompleteMarker {
+        let expected_rel_paths: std::collections::HashSet<PathBuf> = files
+            .iter()
+            .filter_map(|f| validate_safe_rel_path(&f.path).ok())
+            .collect();
+        prune_unexpected_staging_entries(&staging_dir, &expected_rel_paths);
+
+        let ledger = InstalledLedger {
             model_id: model_id.clone(),
-            variant_id,
+            variant_id: variant_id.clone(),
+            revision: Some(revision),
             completed_at: Utc::now().to_rfc3339(),
             files: files.iter().map(|f| f.path.clone()).collect(),
+            file_records: files
+                .iter()
+                .map(|f| InstalledFileRecord {
+                    path: f.path.clone(),
+                    size: f.size,
+                    sha256: f.sha256.to_ascii_lowercase(),
+                })
+                .collect(),
         };
-        if let Err(err) = write_complete_marker(&variant_dir, &marker) {
+        if let Err(err) = write_installed_ledger(&staging_dir, &ledger) {
             entry.update_and_emit(&self.supervisor, |st| {
                 st.status = ModelDownloadStatus::Failed;
                 st.error = Some(format!("Failed writing .complete.json: {err}"));
             });
             return;
         }
+
+        entry.update_and_emit(&self.supervisor, |st| {
+            st.status = ModelDownloadStatus::Verifying;
+            st.current_file = Some("switching weights".to_string());
+        });
+
+        if !self.supervisor.drain_and_unload_for_update(&model_id).await {
+            entry.update_and_emit(&self.supervisor, |st| {
+                st.status = ModelDownloadStatus::Failed;
+                st.error = Some(format!(
+                    "MODEL_BUSY_FOR_UPDATE: Model '{model_id}' is busy with active requests; retry once idle."
+                ));
+            });
+            return;
+        }
+
+        if let Some(parent) = variant_dir.parent() {
+            if let Err(err) = std::fs::create_dir_all(parent) {
+                entry.update_and_emit(&self.supervisor, |st| {
+                    st.status = ModelDownloadStatus::Failed;
+                    st.error = Some(format!(
+                        "Failed creating model parent dir {}: {err}",
+                        parent.display()
+                    ));
+                });
+                return;
+            }
+        }
+
+        let backup_dir = variant_dir.with_file_name(format!(
+            ".backup-{variant_id}-{}",
+            Uuid::new_v4()
+        ));
+        let had_existing = variant_dir.exists();
+        if had_existing {
+            if let Err(err) = std::fs::rename(&variant_dir, &backup_dir) {
+                entry.update_and_emit(&self.supervisor, |st| {
+                    st.status = ModelDownloadStatus::Failed;
+                    st.error = Some(format!(
+                        "Failed preparing backup dir {}: {err}",
+                        backup_dir.display()
+                    ));
+                });
+                return;
+            }
+        }
+
+        if let Err(err) = std::fs::rename(&staging_dir, &variant_dir) {
+            if had_existing {
+                let _ = std::fs::rename(&backup_dir, &variant_dir);
+            }
+            entry.update_and_emit(&self.supervisor, |st| {
+                st.status = ModelDownloadStatus::Failed;
+                st.error = Some(format!(
+                    "Failed promoting staged directory into {}: {err}",
+                    variant_dir.display()
+                ));
+            });
+            return;
+        }
+
+        if had_existing && backup_dir.exists() {
+            let _ = std::fs::remove_dir_all(&backup_dir);
+        }
+
+        if switch_to_managed {
+            if let Err(err) = self.supervisor.clear_model_path_override(&model_id) {
+                entry.update_and_emit(&self.supervisor, |st| {
+                    st.status = ModelDownloadStatus::Failed;
+                    st.error = Some(format!(
+                        "Weights updated, but failed clearing local path override: {err}"
+                    ));
+                });
+                return;
+            }
+        }
+
+        let _ = self.supervisor.record_model_updates_check(false, None);
 
         entry.update_and_emit(&self.supervisor, |st| {
             st.status = ModelDownloadStatus::Completed;
@@ -716,6 +929,10 @@ impl DownloadManager {
                         message: format!("Failed deleting '{}': {e}", vdir.display()),
                     })?;
                 }
+                let sdir = managed_root.join(format!(".staging-{}", variant.variant_id));
+                if sdir.exists() {
+                    let _ = std::fs::remove_dir_all(&sdir);
+                }
             }
             if managed_root.is_dir() {
                 let is_empty = std::fs::read_dir(&managed_root)
@@ -741,6 +958,39 @@ enum FileOutcome {
     Completed,
     Cancelled,
     Failed(String),
+}
+
+fn prune_unexpected_staging_entries(
+    staging_dir: &Path,
+    expected_rel_paths: &std::collections::HashSet<PathBuf>,
+) {
+    fn walk(
+        root: &Path,
+        dir: &Path,
+        expected: &std::collections::HashSet<PathBuf>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            if path.is_dir() {
+                walk(root, &path, expected);
+                let empty = std::fs::read_dir(&path)
+                    .map(|mut it| it.next().is_none())
+                    .unwrap_or(false);
+                if empty {
+                    let _ = std::fs::remove_dir(&path);
+                }
+            } else if rel != Path::new(".complete.json") && !expected.contains(rel) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    walk(staging_dir, staging_dir, expected_rel_paths);
 }
 
 fn partial_file_path(dest: &Path) -> PathBuf {
@@ -774,35 +1024,6 @@ fn validate_safe_rel_path(raw: &str) -> Result<PathBuf, String> {
         return Err(format!("Invalid relative file path: '{trimmed}'"));
     }
     Ok(clean)
-}
-
-fn compute_file_sha256(path: &Path) -> std::io::Result<String> {
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    Ok(hex)
-}
-
-fn write_complete_marker(variant_dir: &Path, marker: &CompleteMarker) -> std::io::Result<()> {
-    let target = variant_dir.join(".complete.json");
-    let tmp = variant_dir.join(format!(".complete.json.tmp.{}", Uuid::new_v4()));
-    let bytes = serde_json::to_vec_pretty(marker)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, &target)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1091,5 +1312,178 @@ mod tests {
             lower.contains("connect") || lower.contains("refused") || lower.contains("os error"),
             "expected underlying cause in formatted error, got: {formatted}"
         );
+    }
+
+    #[tokio::test]
+    async fn incremental_update_reuses_unchanged_downloads_mtp_prunes_obsolete_and_preserves_rollback() {
+        use std::sync::atomic::AtomicUsize;
+
+        let tmp = std::env::temp_dir().join(format!("acpm-dl-inc-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let shared_cfg = b"{\"shared\":true}".to_vec();
+        let shared_sha = sha256_hex(&shared_cfg);
+        let weight_v2 = b"llm-weights-v2-bytes".to_vec();
+        let weight_v2_sha = sha256_hex(&weight_v2);
+        let mtp_v2 = b"mtp-drafter-v2-bytes".to_vec();
+        let mtp_v2_sha = sha256_hex(&mtp_v2);
+
+        let cfg_hits = Arc::new(AtomicUsize::new(0));
+        let cfg_hits_srv = Arc::clone(&cfg_hits);
+        let shared_srv = shared_cfg.clone();
+        let weight_srv = weight_v2.clone();
+        let mtp_srv = mtp_v2.clone();
+
+        let app = Router::new()
+            .route(
+                "/config.json",
+                get(move || {
+                    let hits = Arc::clone(&cfg_hits_srv);
+                    let data = shared_srv.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        data
+                    }
+                }),
+            )
+            .route("/model.safetensors", get(move || async move { weight_srv.clone() }))
+            .route("/mtp/model.safetensors", get(move || async move { mtp_srv.clone() }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let vdir = tmp.join("models/yanmo-correct-4b-cot/darwin-arm64-mlx-8bit");
+        std::fs::create_dir_all(&vdir).unwrap();
+        std::fs::write(vdir.join("config.json"), &shared_cfg).unwrap();
+        std::fs::write(vdir.join("model.safetensors"), b"old-v1-weight").unwrap();
+        std::fs::write(vdir.join("obsolete-shard.safetensors"), b"remove-me").unwrap();
+        crate::weight_store::write_installed_ledger(
+            &vdir,
+            &crate::weight_store::InstalledLedger {
+                model_id: "yanmo-correct-4b-cot".to_string(),
+                variant_id: "darwin-arm64-mlx-8bit".to_string(),
+                revision: Some("v1".to_string()),
+                completed_at: "2026-12-07T00:00:00Z".to_string(),
+                files: vec![
+                    "config.json".to_string(),
+                    "model.safetensors".to_string(),
+                    "obsolete-shard.safetensors".to_string(),
+                ],
+                file_records: vec![crate::weight_store::InstalledFileRecord {
+                    path: "config.json".to_string(),
+                    size: shared_cfg.len() as u64,
+                    sha256: shared_sha.clone(),
+                }],
+            },
+        )
+        .unwrap();
+
+        let manifest = format!(
+            r#"{{
+  "schema_version": 1,
+  "manifest_revision": "2026-12-08",
+  "published_at": "2026-12-08T00:00:00Z",
+  "models": [
+    {{
+      "id": "yanmo-correct-4b-cot",
+      "capability": "llm",
+      "display_name": "Yanmo 4B",
+      "description": "Test",
+      "features": {{"supports_cot": true, "supports_prompt_cache": true}},
+      "lifecycle": {{"default_priority": "interactive", "idle_timeout_sec": 300, "pin_policy": "auto"}},
+      "variants": [
+        {{
+          "variant_id": "darwin-arm64-mlx-8bit",
+          "platform": "darwin-arm64",
+          "accelerator": "mlx",
+          "quant": "8bit",
+          "engine": "mlx-swift",
+          "revision": "v2",
+          "compute_slot": {{"type": "gpu", "device_id": 0}},
+          "footprint": {{"unified_mb": 4000}},
+          "disk_mb": 100,
+          "files": [
+            {{"path": "config.json", "size": {}, "sha256": "{shared_sha}", "url": "http://{addr}/config.json"}},
+            {{"path": "model.safetensors", "size": {}, "sha256": "{weight_v2_sha}", "url": "http://{addr}/model.safetensors"}}
+          ],
+          "mtp_files": [
+            {{"path": "mtp/model.safetensors", "size": {}, "sha256": "{mtp_v2_sha}", "url": "http://{addr}/mtp/model.safetensors"}}
+          ]
+        }}
+      ]
+    }}
+  ]
+}}"#,
+            shared_cfg.len(),
+            weight_v2.len(),
+            mtp_v2.len(),
+        );
+
+        let supervisor = make_supervisor(&tmp, &manifest);
+        let downloader = DownloadManager::new(supervisor.clone());
+
+        downloader
+            .start_update(
+                "yanmo-correct-4b-cot",
+                Some("8bit".to_string()),
+                false,
+                "upd-1".to_string(),
+                "test".to_string(),
+            )
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let final_st = loop {
+            let st = downloader.get_download("yanmo-correct-4b-cot").unwrap();
+            if matches!(
+                st.status,
+                ModelDownloadStatus::Completed
+                    | ModelDownloadStatus::Failed
+                    | ModelDownloadStatus::Cancelled
+            ) {
+                break st;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "update timed out");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        assert_eq!(final_st.status, ModelDownloadStatus::Completed);
+        assert_eq!(cfg_hits.load(Ordering::SeqCst), 0, "unchanged config.json must be reused via link without HTTP");
+        assert_eq!(std::fs::read(vdir.join("model.safetensors")).unwrap(), weight_v2);
+        assert_eq!(std::fs::read(vdir.join("mtp/model.safetensors")).unwrap(), mtp_v2);
+        assert!(!vdir.join("obsolete-shard.safetensors").exists());
+        let ledger = crate::weight_store::read_installed_ledger(&vdir).unwrap();
+        assert_eq!(ledger.revision.as_deref(), Some("v2"));
+        assert_eq!(ledger.file_records.len(), 3);
+
+        // Next, verify failed update does NOT overwrite live v2 files.
+        let bad_manifest = manifest.replace(&weight_v2_sha, "0000000000000000000000000000000000000000000000000000000000000000").replace("\"v2\"", "\"v3\"");
+        supervisor.replace_registry(ModelRegistry::from_json_str(&bad_manifest).unwrap(), "remote_cached");
+        downloader
+            .start_update(
+                "yanmo-correct-4b-cot",
+                Some("8bit".to_string()),
+                false,
+                "upd-bad".to_string(),
+                "test".to_string(),
+            )
+            .unwrap();
+        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);
+        let bad_st = loop {
+            let st = downloader.get_download("yanmo-correct-4b-cot").unwrap();
+            if matches!(st.status, ModelDownloadStatus::Completed | ModelDownloadStatus::Failed | ModelDownloadStatus::Cancelled) {
+                break st;
+            }
+            assert!(tokio::time::Instant::now() < deadline2);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(bad_st.status, ModelDownloadStatus::Failed);
+        assert_eq!(std::fs::read(vdir.join("model.safetensors")).unwrap(), weight_v2, "live v2 directory must stay intact on failed staged update");
+
+        srv.abort();
+        supervisor.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

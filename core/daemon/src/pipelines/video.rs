@@ -191,6 +191,7 @@ pub async fn segment_video(
             decode_ms: total_decode_ms,
             kv_cache_hit: None,
             voice_cache_hit: None,
+            ..Default::default()
         }),
     })
 }
@@ -284,6 +285,7 @@ pub async fn detect_shots(
         decode_ms,
         kv_cache_hit: None,
         voice_cache_hit: None,
+        ..Default::default()
     });
     Ok(parsed)
 }

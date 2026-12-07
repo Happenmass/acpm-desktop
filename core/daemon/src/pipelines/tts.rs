@@ -152,6 +152,7 @@ pub async fn synthesize(
             decode_ms,
             kv_cache_hit: None,
             voice_cache_hit: Some(file_resp.voice_cache_hit),
+            ..Default::default()
         });
         return Ok(SpeechOutput::File(file_resp));
     }
