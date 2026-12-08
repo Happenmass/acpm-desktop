@@ -60,7 +60,7 @@
 | 逻辑模型 ID | 能力 | 说明与特点 | 公开 HuggingFace 仓库 / 来源 |
 | --- | --- | --- | --- |
 | `yanmo-correct-4b-cot` | `llm` | 本地 4B 思维链纠错 / 对话模型（16 GB+ 推荐，支持 `<think>` 拆分与 KV 缓存） | [Happenmasss/yanmo-correct-4b-cot-mlx-8bit](https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit) |
-| `yanmo-correct-9b-cot` | `llm` | 高精度蒸馏 9B 思维链纠错模型（24 GB+ 推荐，支持 `<think>` 拆分与 KV 缓存） | [Happenmasss/yanmo-correct-9b-cot-mlx-8bit](https://huggingface.co/Happenmasss/yanmo-correct-9b-cot-mlx-8bit) |
+| `yanmo-correct-9b-cot` | `llm` | 高精度 9B 思维链纠错模型（24 GB+ 推荐，支持 `<think>` 拆分、KV 缓存与原生 MTP 投机解码） | [Happenmasss/yanmo-correct-9b-cot-mlx-8bit](https://huggingface.co/Happenmasss/yanmo-correct-9b-cot-mlx-8bit) |
 | `qwen3-asr-0.6b` | `asr` | 轻量多语种语音识别，适合 16 GB 机型与 LLM 协同热驻留 | MLX Community |
 | `qwen3-asr-1.7b` | `asr` | 高精度多语种与方言识别，适合 24 GB+ 统一内存主机 | MLX Community |
 | `sensevoice-small` | `asr` | 跨平台 CPU ONNX 多语种识别（中/粤/英/日/韩 int8），不占 GPU 显存，作轻量 CPU 离线备选（仅支持 `/v1/audio/transcriptions`，流式返回 `501`） | [csukuangfj/sherpa-onnx-sense-voice](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17) |

@@ -11,7 +11,7 @@
 | 逻辑模型 ID | 参数规模与量化 | 推荐主机内存 | 实测运行时占用 | HuggingFace 公开仓库 |
 | --- | --- | --- | --- | --- |
 | `yanmo-correct-4b-cot` | 4B · MLX 8-bit | 16 GB+ 统一内存 | ~4.8 GB | [Happenmasss/yanmo-correct-4b-cot-mlx-8bit](https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit) |
-| `yanmo-correct-9b-cot` | 9B Distill · MLX 8-bit | 24 GB+ 统一内存 | ~9.5 GB | [Happenmasss/yanmo-correct-9b-cot-mlx-8bit](https://huggingface.co/Happenmasss/yanmo-correct-9b-cot-mlx-8bit) |
+| `yanmo-correct-9b-cot` | Qwen3.5-9B · MLX 8-bit + MTP | 24 GB+ 统一内存 | ~9.5 GB（+465 MB MTP） | [Happenmasss/yanmo-correct-9b-cot-mlx-8bit](https://huggingface.co/Happenmasss/yanmo-correct-9b-cot-mlx-8bit) |
 
 > 如果您通过 `hf download Happenmasss/yanmo-correct-4b-cot-mlx-8bit`（或 `huggingface_hub.snapshot_download`）拉取到默认 HuggingFace 缓存目录，启动 `AcpmRuntime.app` / `acpmd` 后无需额外配置路径即可自动识别就绪。
 
@@ -45,7 +45,7 @@
 | 逻辑模型 ID | 能力 | macOS 15+ 引擎 | Windows 引擎（预留） | 核心特性 | 模型来源 |
 | --- | --- | --- | --- | --- | --- |
 | `yanmo-correct-4b-cot` | `llm` | `mlx-swift` (`MLXLLM`, 4/8-bit) | `cuda-llamacpp` (`q4_k_m`) | 流式 `<think>` 拆分、System Prompt 前缀 KV 缓存 | [HF 8-bit](https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit) |
-| `yanmo-correct-9b-cot` | `llm` | `mlx-swift` (`MLXLLM`, 8-bit) | — | 高精度蒸馏纠错（24 GB+ 推荐）、流式 `<think>` 拆分 | [HF 8-bit](https://huggingface.co/Happenmasss/yanmo-correct-9b-cot-mlx-8bit) |
+| `yanmo-correct-9b-cot` | `llm` | `mlx-swift` (`MLXLLM`, 8-bit) | — | 高精度 9B 纠错（24 GB+ 推荐）、流式 `<think>` 拆分、原生 MTP 投机解码 | [HF 8-bit](https://huggingface.co/Happenmasss/yanmo-correct-9b-cot-mlx-8bit) |
 | `qwen3-asr-0.6b` / `1.7b` | `asr` | `mlx-swift` (`MLXAudioSTT`) | `cuda-qwen-asr` | `file_path` 零拷贝、`vad_filter` 长音频分窗 | MLX Community |
 | `sensevoice-small` | `asr` | `onnxruntime` (CPU) | `onnxruntime` (CPU) | 中/粤/英/日/韩 INT8 ONNX、零 GPU 显存占用（CPU 备选） | [csukuangfj/sherpa-onnx-sense-voice](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17) |
 | `qwen3-tts-0.6b` / `1.7b` | `tts` | `mlx-swift` (`MLXAudioTTS`) | `cuda-qwen-tts` | 参考音频音色克隆、音色库持久化、可抢占批量合成 | MLX Community |

@@ -425,6 +425,12 @@ mod tests {
         assert!(yanmo_8bit.has_mtp_files());
         assert_eq!(yanmo_8bit.effective_revision(), "v17");
 
+        let (_, yanmo_9b_8bit) = default_reg
+            .resolve_variant("yanmo-correct-9b-cot", "darwin-arm64", Some("8bit"))
+            .unwrap();
+        assert!(yanmo_9b_8bit.has_mtp_files());
+        assert_eq!(yanmo_9b_8bit.effective_revision(), "v17");
+
         let bad_manifest = r#"{
           "schema_version": 1,
           "models": [{

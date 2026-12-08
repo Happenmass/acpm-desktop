@@ -577,7 +577,7 @@ mod tests {
         let v2_sha = sha256_hex(&v2_bytes);
 
         // Serve a v2 remote manifest over loopback HTTP.
-        let remote_manifest = build_manifest("2026-12-08T00:00:00Z", "v2", &v2_sha, v2_bytes.len(), None);
+        let remote_manifest = build_manifest("2099-01-03T00:00:00Z", "v2", &v2_sha, v2_bytes.len(), None);
         let remote_body = remote_manifest.clone();
         let app = Router::new().route(
             "/registry.json",
@@ -592,7 +592,7 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let initial_manifest = build_manifest("2026-12-07T00:00:00Z", "v1", &v1_sha, v1_bytes.len(), None);
+        let initial_manifest = build_manifest("2099-01-02T00:00:00Z", "v1", &v1_sha, v1_bytes.len(), None);
         let sup = make_supervisor(&tmp, &initial_manifest);
         sup.configure_registry_updates(
             Some(format!("http://{addr}/registry.json")),
@@ -609,7 +609,7 @@ mod tests {
             serde_json::json!({
                 "model_id": "speech-vad-pyannote",
                 "variant_id": "any-cpu-onnx",
-                "completed_at": "2026-12-07T00:00:00Z",
+                "completed_at": "2099-01-02T00:00:00Z",
                 "files": ["segmentation.onnx"]
             })
             .to_string(),
@@ -639,7 +639,7 @@ mod tests {
         let (reloaded_reg, reloaded_src) =
             load_initial_registry(None, &sup.paths().registry_cache_json, true).unwrap();
         assert_eq!(reloaded_src, "remote_cached");
-        assert_eq!(reloaded_reg.published_at(), Some("2026-12-08T00:00:00Z"));
+        assert_eq!(reloaded_reg.published_at(), Some("2099-01-03T00:00:00Z"));
 
         let older_cli_path = tmp.join("cli-registry.json");
         std::fs::write(&older_cli_path, &initial_manifest).unwrap();
@@ -650,7 +650,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(reloaded_cli_src, "remote_cached");
-        assert_eq!(reloaded_cli.published_at(), Some("2026-12-08T00:00:00Z"));
+        assert_eq!(reloaded_cli.published_at(), Some("2099-01-03T00:00:00Z"));
 
         let (disabled_cli, disabled_cli_src) = load_initial_registry(
             Some(&older_cli_path),
@@ -659,11 +659,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(disabled_cli_src, "file");
-        assert_eq!(disabled_cli.published_at(), Some("2026-12-07T00:00:00Z"));
+        assert_eq!(disabled_cli.published_at(), Some("2099-01-02T00:00:00Z"));
 
         // 3b. Stale remote manifest (older or missing published_at) does not downgrade active registry.
         let stale_manifest =
-            build_manifest("2026-12-06T00:00:00Z", "v0", &v1_sha, v1_bytes.len(), None);
+            build_manifest("2099-01-01T00:00:00Z", "v0", &v1_sha, v1_bytes.len(), None);
         let stale_app = Router::new().route(
             "/stale.json",
             get(move || {
@@ -686,7 +686,7 @@ mod tests {
         assert!(r_stale.remote_error.is_none());
         assert_eq!(
             sup.registry().published_at(),
-            Some("2026-12-08T00:00:00Z")
+            Some("2099-01-03T00:00:00Z")
         );
         assert_eq!(r_stale.models[0].available_revision, "v2");
         stale_srv.abort();
@@ -722,7 +722,7 @@ mod tests {
 
         // 5. min_runtime_version newer than current version blocks update cleanly.
         let blocked_manifest =
-            build_manifest("2026-12-09T00:00:00Z", "v3", &v2_sha, v2_bytes.len(), Some("9.9.9"));
+            build_manifest("2099-01-04T00:00:00Z", "v3", &v2_sha, v2_bytes.len(), Some("9.9.9"));
         let blocked_reg = ModelRegistry::from_json_str(&blocked_manifest).unwrap();
         let (b_entry, b_var) = blocked_reg
             .resolve_variant("speech-vad-pyannote", "darwin-arm64", None)
