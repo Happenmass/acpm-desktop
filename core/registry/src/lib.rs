@@ -423,7 +423,7 @@ mod tests {
             .resolve_variant("yanmo-correct-4b-cot", "darwin-arm64", Some("8bit"))
             .unwrap();
         assert!(yanmo_8bit.has_mtp_files());
-        assert_eq!(yanmo_8bit.effective_revision(), "v17");
+        assert_eq!(yanmo_8bit.effective_revision(), "v21");
 
         let (_, yanmo_9b_8bit) = default_reg
             .resolve_variant("yanmo-correct-9b-cot", "darwin-arm64", Some("8bit"))

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "manifest_revision": "2026-12-08-v17-9b",
-  "published_at": "2026-12-08T11:15:00Z",
+  "manifest_revision": "2026-12-12-v21-4b",
+  "published_at": "2026-12-12T07:00:00Z",
   "models": [
     {
       "id": "yanmo-correct-4b-cot",
@@ -64,8 +64,8 @@
           "quant": "8bit",
           "engine": "mlx-swift",
           "runtime_id": "mlx-swift",
-          "revision": "v17",
-          "release_notes": "V17 主干（修复 401 单路死循环与单路强负例 0/15）+ 官方训练原生 BF16 MTP 投机解码头（79.16% 接受率）",
+          "revision": "v21",
+          "release_notes": "V21 主干（全量无候选难例自适应深思考升级 + 零泄漏对比集，双路专名救回 13/15 新高、双路 3269 薄力修复、风格三联 29/30）+ 原生 BF16 MTP 投机解码头（77.94% 接受率）",
           "min_runtime_version": "0.2.7",
           "mtp_footprint_mb": 240,
           "weight_spec": {
@@ -87,43 +87,43 @@
               "path": "config.json",
               "size": 2425,
               "sha256": "f6c4b2159afd2696d52c5983ace7552abb99092f035fbfee6ef927029f344753",
-              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v17/config.json"
+              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v21/config.json"
             },
             {
               "path": "generation_config.json",
               "size": 116,
               "sha256": "62153eb6c69f2e1f426beaa8002b7186437e949c7588167085df14e10e9c0a73",
-              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v17/generation_config.json"
+              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v21/generation_config.json"
             },
             {
               "path": "chat_template.jinja",
               "size": 7756,
               "sha256": "a4aee8afcf2e0711942cf848899be66016f8d14a889ff9ede07bca099c28f715",
-              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v17/chat_template.jinja"
+              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v21/chat_template.jinja"
             },
             {
               "path": "tokenizer.json",
               "size": 19989325,
               "sha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
-              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v17/tokenizer.json"
+              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v21/tokenizer.json"
             },
             {
               "path": "tokenizer_config.json",
               "size": 1160,
               "sha256": "386ba246ba3dfa4d3a21d8bc8712eba38de558e5ac94c2c90436d8f94d519d5e",
-              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v17/tokenizer_config.json"
+              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v21/tokenizer_config.json"
             },
             {
               "path": "model.safetensors.index.json",
               "size": 81008,
               "sha256": "b29176b4a66faeca18c57eb2ddca251134073ac3af87b69e84512a81971a18b3",
-              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v17/model.safetensors.index.json"
+              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v21/model.safetensors.index.json"
             },
             {
               "path": "model.safetensors",
               "size": 4469632533,
-              "sha256": "534603723d0417536f6a89b2282c4d492067fc61c601a694f2f3d5e5dc018165",
-              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v17/model.safetensors"
+              "sha256": "539b6d251304f2420018a1c3147f020700d175d5b1e1cc407a537447ab5d7ab3",
+              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v21/model.safetensors"
             }
           ],
           "mtp_files": [
@@ -131,19 +131,19 @@
               "path": "mtp/config.json",
               "size": 3161,
               "sha256": "ddc63e1c717afa86c865bb5e01313d89d72bb53b97ad4a8a03ba8510c0621670",
-              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v17/mtp/config.json"
+              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v21/mtp/config.json"
             },
             {
               "path": "mtp/model.safetensors.index.json",
               "size": 990,
               "sha256": "6374edfcdf3c69116f4c42d270c6b68e4179e7bc608e614613a786ccb5c173e8",
-              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v17/mtp/model.safetensors.index.json"
+              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v21/mtp/model.safetensors.index.json"
             },
             {
               "path": "mtp/model.safetensors",
               "size": 241200736,
-              "sha256": "ca363bc4bc86afca14ae78324c7f58626f278792162c17a1c5d7fa0f7169b7af",
-              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v17/mtp/model.safetensors"
+              "sha256": "b3692b30f41c2489768083af974d850303567180a5a5243a32b85c12f17b6f6e",
+              "url": "https://huggingface.co/Happenmasss/yanmo-correct-4b-cot-mlx-8bit/resolve/v21/mtp/model.safetensors"
             }
           ]
         },
